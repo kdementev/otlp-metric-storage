@@ -85,6 +85,16 @@ func (h *seriesHasher) seriesID(resource, scope, stream componentHash, attrs []*
 	return SeriesID(h.hash())
 }
 
+// descriptive fingerprints the stored series fields that SeriesID excludes.
+// Only the local cache compares these hashes, so they need no version.
+func (h *seriesHasher) descriptive(r *SeriesRow) uint64 {
+	h.buf = appendString(h.buf[:0], r.MetricDescription)
+	h.buf = appendString(h.buf, r.ResourceSchemaURL)
+	h.buf = appendString(h.buf, r.ScopeSchemaURL)
+	h.buf = binary.LittleEndian.AppendUint32(h.buf, r.ScopeDroppedAttrCount)
+	return xxh3.Hash(h.buf)
+}
+
 // appendAttributes encodes attributes sorted by key. For duplicate keys the
 // last occurrence wins, matching kvToMap.
 func (h *seriesHasher) appendAttributes(b []byte, attrs []*commonpb.KeyValue) []byte {

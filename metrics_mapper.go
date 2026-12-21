@@ -57,10 +57,12 @@ func (r Rejections) Message() string {
 }
 
 // MapMetrics converts resource metrics to series rows and data point rows.
-// updatedAt becomes the version of every series row it produces.
-func MapMetrics(resourceMetrics []*metricspb.ResourceMetrics, updatedAt time.Time) MappedMetrics {
+// With a cache, callers must pass all returned series rows to stored.resolve
+// even on failure. A nil cache emits every series with version updatedAt.
+func MapMetrics(resourceMetrics []*metricspb.ResourceMetrics, updatedAt time.Time, stored *seriesCache) MappedMetrics {
 	m := metricsMapper{
 		updatedAt: updatedAt,
+		stored:    stored,
 		seen:      make(map[seriesKey]struct{}),
 		out:       MappedMetrics{Rejected: Rejections{}},
 	}
@@ -78,7 +80,8 @@ type seriesKey struct {
 type metricsMapper struct {
 	hasher    seriesHasher
 	updatedAt time.Time
-	seen      map[seriesKey]struct{}
+	stored    *seriesCache
+	seen      map[seriesKey]struct{} // series handled in this request
 	out       MappedMetrics
 }
 
@@ -86,6 +89,7 @@ type metricsMapper struct {
 type seriesContext struct {
 	resourceHash, scopeHash, streamHash componentHash
 	template                            SeriesRow // all fields except Day, SeriesID, Attributes
+	descriptive                         uint64    // fingerprint of template's descriptive fields
 }
 
 func (m *metricsMapper) mapResource(rm *metricspb.ResourceMetrics) {
@@ -160,6 +164,7 @@ func (m *metricsMapper) mapNumberPoints(ctx seriesContext, typ MetricType, tempo
 	ctx.template.AggregationTemporality = temporality
 	ctx.template.IsMonotonic = monotonic
 	ctx.streamHash = m.hasher.stream(ctx.template.MetricName, typ, ctx.template.MetricUnit, temporality, monotonic)
+	ctx.descriptive = m.hasher.descriptive(&ctx.template)
 
 	for _, dp := range points {
 		// Validate before hashing, so invalid points create no series rows.
@@ -205,17 +210,22 @@ func validateNumberPoint(dp *metricspb.NumberDataPoint) (value float64, reason s
 	return 0, "number data point without value"
 }
 
-// addSeries records a series row for the day, once per request.
+// addSeries defers allocating point attributes until a series needs writing.
 func (m *metricsMapper) addSeries(ctx seriesContext, id SeriesID, day time.Time, attrs []*commonpb.KeyValue) {
 	key := seriesKey{id: id, day: day.Unix()}
 	if _, ok := m.seen[key]; ok {
 		return
 	}
 	m.seen[key] = struct{}{}
+	skip, version := m.stored.acquire(key, ctx.descriptive, m.updatedAt)
+	if skip {
+		return
+	}
 	row := ctx.template
+	row.UpdatedAt = version
 	row.Day = day
 	row.SeriesID = id
-	row.Attributes = kvToMap(attrs) // only for new series: most points reuse one
+	row.Attributes = kvToMap(attrs)
 	m.out.Series = append(m.out.Series, row)
 }
 

@@ -13,10 +13,12 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -43,6 +45,8 @@ func TestMain(m *testing.M) {
 		testcontainers.WithEnv(map[string]string{
 			"CLICKHOUSE_USER":     testClickHouseUser,
 			"CLICKHOUSE_PASSWORD": testClickHousePassword,
+			// Lets tests create users and settings profiles.
+			"CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT": "1",
 		}),
 		testcontainers.WithWaitStrategy(
 			wait.ForListeningPort("9000/tcp").WithStartupTimeout(60*time.Second),
@@ -318,7 +322,8 @@ func TestSeriesKeepsLatestUpdate(t *testing.T) {
 	older.UpdatedAt = time.Date(2026, 1, 2, 9, 0, 0, 0, time.UTC)
 	newer := testSeriesRow(id, day)
 	newer.MetricDescription = "new description"
-	newer.UpdatedAt = older.UpdatedAt.Add(time.Minute)
+	// Both versions would tie at millisecond precision.
+	newer.UpdatedAt = older.UpdatedAt.Add(100 * time.Microsecond)
 
 	// Keep both versions visible until the query-time lookup has run.
 	if err := store.conn.Exec(ctx, "SYSTEM STOP MERGES "+seriesTable); err != nil {
@@ -657,16 +662,15 @@ func TestGRPCToClickHouse(t *testing.T) {
 		t.Errorf("rejected %d data points, want the 1 histogram point", got)
 	}
 
-	// Same gauge series again: the series row is written a second time.
 	if _, err := client.Export(ctx, &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: testResourceMetrics(
 		gaugeMetric("e2e.gauge", numberPoint(second, 42, kv("cpu", intValue(0)))),
 	)}); err != nil {
 		t.Fatalf("exporting second gauge point via grpc: %v", err)
 	}
-	// Logical series: physical duplicates may already be merged away.
-	assertCount(t, store, "SELECT count() FROM "+seriesTable+" FINAL", 2)
+	// Omit FINAL so any unmerged duplicates remain visible.
+	assertCount(t, store, "SELECT count() FROM "+seriesTable, 2)
 
-	// FINAL collapses the duplicate series rows, so each point joins once.
+	// FINAL prevents duplicate joins after restarts or metadata changes.
 	rows, err := store.conn.Query(ctx, `
 		SELECT s.ServiceName, s.MetricName, s.Attributes['cpu'], g.Value
 		FROM `+gaugeTable+` AS g
@@ -712,6 +716,276 @@ func TestGRPCToClickHouse(t *testing.T) {
 	}
 	if sum != 7 {
 		t.Errorf("sum value = %v, want 7", sum)
+	}
+}
+
+func TestConnectionInsertSettings(t *testing.T) {
+	store := newTestStore(t)
+	var async, wait bool
+	if err := store.conn.QueryRow(t.Context(),
+		`SELECT getSetting('async_insert'), getSetting('wait_for_async_insert')`).Scan(&async, &wait); err != nil {
+		t.Fatalf("reading settings: %v", err)
+	}
+	if !async || !wait {
+		t.Errorf("async_insert=%t wait_for_async_insert=%t, want both true", async, wait)
+	}
+	if mode := deduplicateInsertMode(t, store.conn); mode != "enable" {
+		t.Errorf("deduplicate_insert = %q, want enable", mode)
+	}
+}
+
+func deduplicateInsertMode(t *testing.T, conn driver.Conn) string {
+	t.Helper()
+	var mode string
+	if err := conn.QueryRow(t.Context(), "SELECT toString(getSetting('deduplicate_insert'))").Scan(&mode); err != nil {
+		t.Fatalf("reading deduplicate_insert: %v", err)
+	}
+	return mode
+}
+
+func userWithProfile(t *testing.T, store *ClickHouseMetricsStore, profileSettings string) ClickHouseConfig {
+	t.Helper()
+	var database string
+	if err := store.conn.QueryRow(t.Context(), "SELECT currentDatabase()").Scan(&database); err != nil {
+		t.Fatalf("reading database: %v", err)
+	}
+	user, profile := database+"_user", database+"_profile"
+	adminExec(t, fmt.Sprintf("CREATE SETTINGS PROFILE OR REPLACE %s SETTINGS %s", profile, profileSettings))
+	adminExec(t, fmt.Sprintf("CREATE USER OR REPLACE %s IDENTIFIED BY 'test' SETTINGS PROFILE '%s'", user, profile))
+	adminExec(t, fmt.Sprintf("GRANT ALL ON %s.* TO %s", database, user))
+	t.Cleanup(func() {
+		adminExec(t, "DROP USER IF EXISTS "+user)
+		adminExec(t, "DROP SETTINGS PROFILE IF EXISTS "+profile)
+	})
+	cfg := testClickHouseConfig(database)
+	cfg.Username, cfg.Password = user, "test"
+	return cfg
+}
+
+func TestRetryDeduplicationOverridesProfile(t *testing.T) {
+	admin := newTestStore(t)
+	cfg := userWithProfile(t, admin, "deduplicate_insert = 'disable'")
+
+	// Verify the profile takes effect without the store's overrides.
+	plain, err := clickhouse.Open(&clickhouse.Options{Addr: []string{cfg.Addr},
+		Auth: clickhouse.Auth{Database: cfg.Database, Username: cfg.Username, Password: cfg.Password}})
+	if err != nil {
+		t.Fatalf("opening plain connection: %v", err)
+	}
+	defer plain.Close()
+	if mode := deduplicateInsertMode(t, plain); mode != "disable" {
+		t.Fatalf("profile not applied: deduplicate_insert = %q on a plain connection", mode)
+	}
+
+	store, err := NewClickHouseMetricsStore(t.Context(), cfg)
+	if err != nil {
+		t.Fatalf("connecting as profile user: %v", err)
+	}
+	defer store.Close()
+	if mode := deduplicateInsertMode(t, store.conn); mode != "enable" {
+		t.Fatalf("store connection: deduplicate_insert = %q, want enable", mode)
+	}
+
+	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store})
+	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	request := exportRequest(gaugeMetric("g", numberPoint(ts, 1)), sumMetric("s", numberPoint(ts, 5)))
+	if _, err := server.Export(t.Context(), request); status.Code(err) != codes.Unavailable {
+		t.Fatalf("first attempt: error = %v, want code Unavailable", err)
+	}
+	if _, err := server.Export(t.Context(), request); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	assertCount(t, admin, "SELECT count() FROM "+gaugeTable, 1)
+	assertCount(t, admin, "SELECT count() FROM "+sumTable, 1)
+}
+
+func TestLockedDeduplicationFailsStartup(t *testing.T) {
+	admin := newTestStore(t)
+	cfg := userWithProfile(t, admin, "deduplicate_insert = 'disable' CONST")
+
+	store, err := NewClickHouseMetricsStore(t.Context(), cfg)
+	if err == nil {
+		defer store.Close()
+		err = store.CreateTables(t.Context())
+	}
+	if err == nil || !strings.Contains(err.Error(), "deduplicate_insert") {
+		t.Fatalf("startup error = %v, want a failure naming deduplicate_insert", err)
+	}
+	t.Logf("startup error: %v", err)
+}
+
+func TestConcurrentExportsShareFlushes(t *testing.T) {
+	store := newTestStore(t)
+	server := newServer("test", store)
+	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	const exports = 8
+	requests := make([]*colmetricspb.ExportMetricsServiceRequest, exports)
+	for i := range requests {
+		requests[i] = exportRequest(gaugeMetric(fmt.Sprintf("g%d", i), numberPoint(ts, float64(i))))
+	}
+	// Use server time to exclude log entries from earlier runs.
+	var started time.Time
+	if err := store.conn.QueryRow(t.Context(), "SELECT now64(6)").Scan(&started); err != nil {
+		t.Fatalf("reading server time: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for _, request := range requests {
+		wg.Go(func() {
+			<-start
+			if _, err := server.Export(t.Context(), request); err != nil {
+				t.Errorf("Export: %v", err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	assertCount(t, store, "SELECT count() FROM "+gaugeTable, exports)
+
+	if err := store.conn.Exec(t.Context(), "SYSTEM FLUSH LOGS"); err != nil {
+		t.Fatalf("flushing logs: %v", err)
+	}
+	var inserts, flushes uint64
+	if err := store.conn.QueryRow(t.Context(), `
+		SELECT count(), uniqExact(flush_query_id) FROM system.asynchronous_insert_log
+		WHERE database = currentDatabase() AND table = $1 AND status = 'Ok'
+			AND event_time_microseconds >= $2`, gaugeTable, started,
+	).Scan(&inserts, &flushes); err != nil {
+		t.Fatalf("querying asynchronous_insert_log: %v", err)
+	}
+	t.Logf("%d gauge inserts in %d flushes", inserts, flushes)
+	if inserts != exports {
+		t.Errorf("%d async gauge inserts, want %d: inserts must use the async path", inserts, exports)
+	}
+	if flushes >= inserts {
+		t.Errorf("%d flushes for %d concurrent inserts, want the server to combine them", flushes, inserts)
+	}
+
+	// Retry every request to cover inserts that shared a flush.
+	for i, request := range requests {
+		if _, err := server.Export(t.Context(), request); err != nil {
+			t.Fatalf("retry %d: %v", i, err)
+		}
+	}
+	assertCount(t, store, "SELECT count() FROM "+gaugeTable, exports)
+	assertCount(t, store, "SELECT uniqExact(SeriesID) FROM "+gaugeTable, exports)
+}
+
+// heldSeriesStore can delay or drop an acknowledgement after a real insert.
+type heldSeriesStore struct {
+	*ClickHouseMetricsStore
+	mu    sync.Mutex
+	holds map[string]*seriesHold // by MetricDescription, used once
+}
+
+type seriesHold struct {
+	stored  chan struct{} // closed once the rows are in ClickHouse
+	release chan struct{} // close to let the confirmation through
+	err     error         // returned instead of success, e.g. a lost acknowledgement
+}
+
+func (s *heldSeriesStore) hold(description string, err error) *seriesHold {
+	h := &seriesHold{stored: make(chan struct{}), release: make(chan struct{}), err: err}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.holds == nil {
+		s.holds = map[string]*seriesHold{}
+	}
+	s.holds[description] = h
+	return h
+}
+
+func (s *heldSeriesStore) InsertSeries(ctx context.Context, rows []SeriesRow) error {
+	err := s.ClickHouseMetricsStore.InsertSeries(ctx, rows)
+	s.mu.Lock()
+	h := s.holds[rows[0].MetricDescription]
+	delete(s.holds, rows[0].MetricDescription)
+	s.mu.Unlock()
+	if h == nil {
+		return err
+	}
+	close(h.stored)
+	<-h.release
+	return errors.Join(err, h.err)
+}
+
+// The highest version must win regardless of acknowledgement order.
+func TestSeriesCacheFollowsStoredRow(t *testing.T) {
+	type step struct {
+		export  string // description to export
+		hold    bool   // hold this export's series confirmation until released
+		fail    bool   // with hold: report a lost acknowledgement on release
+		release string // release the held export with this description and wait for it
+	}
+	tests := map[string]struct {
+		steps []step
+		want  string // description of the latest export
+	}{
+		// A late confirmation of A must leave B cached.
+		"confirmations reversed": {
+			[]step{{export: "A", hold: true}, {export: "B"}, {release: "A"}, {export: "A"}}, "A",
+		},
+		// Check immediately after releasing B so a later export cannot repair a skipped A.
+		"cached, pending change, newer export": {
+			[]step{{export: "A"}, {export: "B", hold: true}, {export: "A"}, {release: "B"}}, "A",
+		},
+		// ClickHouse stored B despite the error, so the final A must be written.
+		"lost acknowledgement": {
+			[]step{{export: "A", hold: true}, {export: "B", hold: true, fail: true}, {release: "B"}, {release: "A"}, {export: "A"}}, "A",
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			store := &heldSeriesStore{ClickHouseMetricsStore: newTestStore(t)}
+			server := newServer("test", store)
+			ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+			export := func(description string) error {
+				metric := gaugeMetric("g", numberPoint(ts, 1))
+				metric.Description = description
+				_, err := server.Export(t.Context(), exportRequest(metric))
+				return err
+			}
+
+			type pending struct {
+				hold *seriesHold
+				done chan error
+			}
+			held := map[string]pending{}
+			for _, s := range tt.steps {
+				switch {
+				case s.release != "":
+					p := held[s.release]
+					close(p.hold.release)
+					err := <-p.done
+					if (err != nil) != (p.hold.err != nil) {
+						t.Fatalf("held export: error = %v", err)
+					}
+				case s.hold:
+					var lost error
+					if s.fail {
+						lost = errors.New("acknowledgement lost")
+					}
+					p := pending{hold: store.hold(s.export, lost), done: make(chan error, 1)}
+					go func() { p.done <- export(s.export) }()
+					<-p.hold.stored // its UpdatedAt is older than every later export's
+					held[s.export] = p
+				default:
+					if err := export(s.export); err != nil {
+						t.Fatalf("export %s: %v", s.export, err)
+					}
+				}
+			}
+
+			var description string
+			if err := store.conn.QueryRow(t.Context(),
+				"SELECT MetricDescription FROM "+seriesTable+" FINAL WHERE MetricName = 'g'").Scan(&description); err != nil {
+				t.Fatalf("reading series: %v", err)
+			}
+			if description != tt.want {
+				t.Errorf("kept description = %q, want %q from the latest export", description, tt.want)
+			}
+		})
 	}
 }
 

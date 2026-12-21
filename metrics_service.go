@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -13,24 +14,26 @@ import (
 )
 
 type dash0MetricsServiceServer struct {
-	addr  string
-	store MetricsStore
+	addr   string
+	store  MetricsStore
+	series *seriesCache // series rows confirmed stored
 
 	colmetricspb.UnimplementedMetricsServiceServer
 }
 
 func newServer(addr string, store MetricsStore) colmetricspb.MetricsServiceServer {
-	return &dash0MetricsServiceServer{addr: addr, store: store}
+	return &dash0MetricsServiceServer{addr: addr, store: store, series: newSeriesCache(defaultSeriesCacheSize)}
 }
 
 func (m *dash0MetricsServiceServer) Export(ctx context.Context, request *colmetricspb.ExportMetricsServiceRequest) (*colmetricspb.ExportMetricsServiceResponse, error) {
 	slog.DebugContext(ctx, "Received ExportMetricsServiceRequest")
 	metricsReceivedCounter.Add(ctx, 1)
 
-	mapped := MapMetrics(request.GetResourceMetrics(), time.Now().UTC())
+	mapped := MapMetrics(request.GetResourceMetrics(), time.Now().UTC(), m.series)
 
 	if len(mapped.Gauge)+len(mapped.Sum) > 0 {
 		if m.store == nil {
+			m.series.resolve(mapped.Series, false)
 			return nil, status.Error(codes.Unavailable, "metrics store is not configured")
 		}
 		if err := m.write(ctx, mapped); err != nil {
@@ -67,14 +70,31 @@ func storeErrorStatus(ctx context.Context, err error) error {
 // write stores series before points so a failed series insert leaves no orphaned points.
 // Retrying a partial write can duplicate points outside the deduplication window.
 func (m *dash0MetricsServiceServer) write(ctx context.Context, mapped MappedMetrics) error {
-	if err := m.store.InsertSeries(ctx, mapped.Series); err != nil {
-		return fmt.Errorf("series: %w", err)
+	if len(mapped.Series) > 0 {
+		// A later point failure leaves confirmed series valid for the retry.
+		err := m.store.InsertSeries(ctx, mapped.Series)
+		m.series.resolve(mapped.Series, err == nil)
+		if err != nil {
+			return fmt.Errorf("series: %w", err)
+		}
 	}
-	if err := m.store.InsertGauge(ctx, mapped.Gauge); err != nil {
-		return fmt.Errorf("gauge points: %w", err)
+	// Overlap independent flushes and let each finish even if another fails.
+	var wg sync.WaitGroup
+	var gaugeErr, sumErr error
+	if len(mapped.Gauge) > 0 {
+		wg.Go(func() {
+			if err := m.store.InsertGauge(ctx, mapped.Gauge); err != nil {
+				gaugeErr = fmt.Errorf("gauge points: %w", err)
+			}
+		})
 	}
-	if err := m.store.InsertSum(ctx, mapped.Sum); err != nil {
-		return fmt.Errorf("sum points: %w", err)
+	if len(mapped.Sum) > 0 {
+		wg.Go(func() {
+			if err := m.store.InsertSum(ctx, mapped.Sum); err != nil {
+				sumErr = fmt.Errorf("sum points: %w", err)
+			}
+		})
 	}
-	return nil
+	wg.Wait()
+	return errors.Join(gaugeErr, sumErr)
 }

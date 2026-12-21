@@ -31,7 +31,8 @@ CREATE TABLE IF NOT EXISTS ` + seriesTable + ` (
     ResourceSchemaUrl      LowCardinality(String) CODEC(ZSTD(1)),
     ScopeSchemaUrl         LowCardinality(String) CODEC(ZSTD(1)),
     ScopeDroppedAttrCount  UInt32 CODEC(ZSTD(1)),
-    UpdatedAt              DateTime64(3, 'UTC') CODEC(Delta(8), ZSTD(1))
+    -- Preserve nanosecond versions. Ties let a late insert overwrite a newer row.
+    UpdatedAt              DateTime64(9, 'UTC') CODEC(Delta(8), ZSTD(1))
 ) ENGINE = ReplacingMergeTree(UpdatedAt)
 PARTITION BY toYYYYMM(Day)
 ORDER BY (Day, MetricName, ServiceName, SeriesID)
@@ -46,15 +47,15 @@ const pointTableFlagsColumn = `
     Flags         UInt32 CODEC(ZSTD(1))`
 
 // Using bare TimeUnix as the final sorting key disables hourly pruning
-// for time-only queries in ClickHouse 26.2. See TestTimeRangeQueriesPrune.
+// for time-only queries in ClickHouse 26.2.
 //
-// ClickHouse deduplicates identical blocks within the configured window.
-// Later retries or different block boundaries can still produce duplicates.
+// Each async insert counts separately toward the deduplication window,
+// even in a shared flush. At 1,000 inserts/s, 10,000 entries cover about 10 s.
 const pointTableSettings = `
 ) ENGINE = MergeTree
 PARTITION BY toDate(TimeUnix)
 ORDER BY (toStartOfHour(TimeUnix), SeriesID, toUnixTimestamp64Nano(TimeUnix))
-SETTINGS non_replicated_deduplication_window = 1000
+SETTINGS non_replicated_deduplication_window = 10000
 `
 
 const numberPointColumns = `

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -15,9 +16,9 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// recordingStore records inserts in call order and can fail one of them.
-// Rows are kept only for inserts that succeed, i.e. what would be persisted.
+// recordingStore records all insert attempts but keeps only successful rows.
 type recordingStore struct {
+	mu      sync.Mutex
 	calls   []string
 	series  []SeriesRow
 	gauge   []NumberPointRow
@@ -41,6 +42,8 @@ func (s *recordingStore) CreateTables(context.Context) error { return nil }
 func (s *recordingStore) Close() error                       { return nil }
 
 func (s *recordingStore) InsertSeries(_ context.Context, rows []SeriesRow) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.record("series"); err != nil {
 		return err
 	}
@@ -49,6 +52,8 @@ func (s *recordingStore) InsertSeries(_ context.Context, rows []SeriesRow) error
 }
 
 func (s *recordingStore) InsertGauge(_ context.Context, rows []NumberPointRow) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.record("gauge"); err != nil {
 		return err
 	}
@@ -57,11 +62,43 @@ func (s *recordingStore) InsertGauge(_ context.Context, rows []NumberPointRow) e
 }
 
 func (s *recordingStore) InsertSum(_ context.Context, rows []NumberPointRow) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if err := s.record("sum"); err != nil {
 		return err
 	}
 	s.sum = append(s.sum, rows...)
 	return nil
+}
+
+// rendezvousStore blocks each point insert until the other starts.
+type rendezvousStore struct {
+	recordingStore
+	gaugeStarted, sumStarted chan struct{}
+}
+
+func meet(ctx context.Context, mine, other chan struct{}) error {
+	close(mine)
+	select {
+	case <-other:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *rendezvousStore) InsertGauge(ctx context.Context, rows []NumberPointRow) error {
+	if err := meet(ctx, s.gaugeStarted, s.sumStarted); err != nil {
+		return err
+	}
+	return s.recordingStore.InsertGauge(ctx, rows)
+}
+
+func (s *rendezvousStore) InsertSum(ctx context.Context, rows []NumberPointRow) error {
+	if err := meet(ctx, s.sumStarted, s.gaugeStarted); err != nil {
+		return err
+	}
+	return s.recordingStore.InsertSum(ctx, rows)
 }
 
 func exportRequest(metrics ...*metricspb.Metric) *colmetricspb.ExportMetricsServiceRequest {
@@ -82,11 +119,115 @@ func TestExportStoresSeriesBeforePoints(t *testing.T) {
 	if out.GetPartialSuccess() != nil {
 		t.Errorf("unexpected partial success: %v", out.GetPartialSuccess())
 	}
-	if want := []string{"series", "gauge", "sum"}; !slices.Equal(store.calls, want) {
-		t.Errorf("insert order = %v, want %v", store.calls, want)
+	if len(store.calls) != 3 || store.calls[0] != "series" ||
+		!slices.Contains(store.calls, "gauge") || !slices.Contains(store.calls, "sum") {
+		t.Errorf("insert calls = %v, want series first, then gauge and sum", store.calls)
 	}
 	if len(store.series) != 2 || len(store.gauge) != 1 || len(store.sum) != 1 {
 		t.Errorf("stored %d series, %d gauge, %d sum rows; want 2, 1, 1", len(store.series), len(store.gauge), len(store.sum))
+	}
+}
+
+func TestExportWritesPointTablesConcurrently(t *testing.T) {
+	store := &rendezvousStore{gaugeStarted: make(chan struct{}), sumStarted: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err := newServer("test", store).Export(ctx, exportRequest(
+		gaugeMetric("g", numberPoint(exportTime, 1)),
+		sumMetric("s", numberPoint(exportTime, 2)),
+	))
+	if err != nil {
+		t.Fatalf("Export: %v (point inserts did not overlap)", err)
+	}
+}
+
+func TestExportFailedPointTableDoesNotStopOthers(t *testing.T) {
+	store := &recordingStore{failOn: "gauge"}
+	_, err := newServer("test", store).Export(t.Context(), exportRequest(
+		gaugeMetric("g", numberPoint(exportTime, 1)),
+		sumMetric("s", numberPoint(exportTime, 2)),
+	))
+	if status.Code(err) != codes.Unavailable {
+		t.Fatalf("Export error = %v, want code Unavailable so clients retry", err)
+	}
+	if len(store.sum) != 1 {
+		t.Errorf("stored %d sum points, want 1: a failed gauge insert must not stop the sum insert", len(store.sum))
+	}
+}
+
+func TestExportWritesOnlyNonEmptyTables(t *testing.T) {
+	store := &recordingStore{}
+	if _, err := newServer("test", store).Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime, 1)))); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if want := []string{"series", "gauge"}; !slices.Equal(store.calls, want) {
+		t.Errorf("insert calls = %v, want %v", store.calls, want)
+	}
+}
+
+func TestExportWritesKnownSeriesOnce(t *testing.T) {
+	store := &recordingStore{}
+	server := newServer("test", store)
+	for i := range 3 {
+		if _, err := server.Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime.Add(time.Duration(i)*time.Minute), 1)))); err != nil {
+			t.Fatalf("Export %d: %v", i, err)
+		}
+	}
+	if want := []string{"series", "gauge", "gauge", "gauge"}; !slices.Equal(store.calls, want) {
+		t.Errorf("insert calls = %v, want %v: the series row only with the first export", store.calls, want)
+	}
+}
+
+func TestExportCachesSeriesOnlyAfterTheyAreStored(t *testing.T) {
+	request := exportRequest(gaugeMetric("g", numberPoint(exportTime, 1)))
+
+	t.Run("series insert fails", func(t *testing.T) {
+		store := &recordingStore{failOn: "series"}
+		server := newServer("test", store)
+		if _, err := server.Export(t.Context(), request); err == nil {
+			t.Fatal("first export: want an error")
+		}
+		store.failOn = ""
+		if _, err := server.Export(t.Context(), request); err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if len(store.series) != 1 {
+			t.Errorf("stored %d series rows, want the retry to write the row the failed insert did not", len(store.series))
+		}
+	})
+
+	t.Run("point insert fails", func(t *testing.T) {
+		store := &recordingStore{failOn: "gauge"}
+		server := newServer("test", store)
+		if _, err := server.Export(t.Context(), request); err == nil {
+			t.Fatal("first export: want an error")
+		}
+		store.failOn = ""
+		if _, err := server.Export(t.Context(), request); err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		if want := []string{"series", "gauge", "gauge"}; !slices.Equal(store.calls, want) {
+			t.Errorf("insert calls = %v, want %v", store.calls, want)
+		}
+	})
+}
+
+// An unresolved write forces every future lookup for that series to miss.
+func TestExportResolvesAllPendingSeries(t *testing.T) {
+	request := exportRequest(gaugeMetric("g", numberPoint(exportTime, 1)), sumMetric("s", numberPoint(exportTime, 2)))
+	for name, store := range map[string]MetricsStore{
+		"stored":              &recordingStore{},
+		"series insert fails": &recordingStore{failOn: "series"},
+		"point insert fails":  &recordingStore{failOn: "sum"},
+		"no store":            nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := newServer("test", store).(*dash0MetricsServiceServer)
+			_, _ = server.Export(t.Context(), request)
+			if n := len(server.series.pending); n != 0 {
+				t.Errorf("%d series still pending after Export returned", n)
+			}
+		})
 	}
 }
 

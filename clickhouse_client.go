@@ -104,6 +104,12 @@ func NewClickHouseMetricsStore(ctx context.Context, cfg ClickHouseConfig) (*Clic
 		},
 		Settings: clickhouse.Settings{
 			"max_execution_time": 60,
+			// Let ClickHouse batch inserts and report flush errors to Export.
+			"async_insert":          1,
+			"wait_for_async_insert": 1,
+			// Override profile defaults here because ClickHouse 26.2 gives
+			// deduplicate_insert precedence over async_insert_deduplicate.
+			"deduplicate_insert": "enable",
 		},
 		DialTimeout: 5 * time.Second,
 	})

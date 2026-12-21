@@ -86,7 +86,7 @@ func TestMapMetricsMixedRequest(t *testing.T) {
 		&metricspb.Metric{Name: "latency", Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{
 			DataPoints: []*metricspb.HistogramDataPoint{{}, {}, {}},
 		}}},
-	), testUpdatedAt)
+	), testUpdatedAt, nil)
 
 	if len(mapped.Gauge) != 2 || len(mapped.Sum) != 2 {
 		t.Fatalf("got %d gauge and %d sum points, want 2 and 2", len(mapped.Gauge), len(mapped.Sum))
@@ -155,9 +155,47 @@ func TestMapMetricsDeduplicatesSeriesWithinRequest(t *testing.T) {
 		testResourceMetrics(gaugeMetric("g", numberPoint(ts, 1))),
 		testResourceMetrics(gaugeMetric("g", numberPoint(ts.Add(time.Minute), 2)))...,
 	)
-	mapped := MapMetrics(rms, testUpdatedAt)
+	mapped := MapMetrics(rms, testUpdatedAt, nil)
 	if len(mapped.Series) != 1 || len(mapped.Gauge) != 2 {
 		t.Fatalf("got %d series rows and %d points, want 1 and 2", len(mapped.Series), len(mapped.Gauge))
+	}
+}
+
+func TestMapMetricsSkipsStoredSeries(t *testing.T) {
+	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	request := func(ts time.Time, description string) []*metricspb.ResourceMetrics {
+		rms := testResourceMetrics(gaugeMetric("g", numberPoint(ts, 1)))
+		rms[0].ScopeMetrics[0].Metrics[0].Description = description
+		return rms
+	}
+	// Isolate pending writes so one case cannot affect another.
+	storedCache := func() *seriesCache {
+		c := newSeriesCache(defaultSeriesCacheSize)
+		c.resolve(MapMetrics(request(ts, "d"), testUpdatedAt, c).Series, true)
+		return c
+	}
+
+	tests := map[string]struct {
+		cache      *seriesCache
+		request    []*metricspb.ResourceMetrics
+		wantSeries int
+	}{
+		"stored series":       {storedCache(), request(ts.Add(time.Hour), "d"), 0},
+		"changed description": {storedCache(), request(ts.Add(time.Hour), "d2"), 1},
+		"next UTC day":        {storedCache(), request(ts.AddDate(0, 0, 1), "d"), 1},
+		"stored and next day": {storedCache(), append(request(ts, "d"), request(ts.AddDate(0, 0, 1), "d")...), 1},
+		"no cache":            {nil, request(ts, "d"), 1},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			mapped := MapMetrics(tt.request, testUpdatedAt, tt.cache)
+			if len(mapped.Series) != tt.wantSeries {
+				t.Errorf("got %d series rows, want %d", len(mapped.Series), tt.wantSeries)
+			}
+			if len(mapped.Gauge) != len(tt.request) {
+				t.Errorf("got %d points, want %d", len(mapped.Gauge), len(tt.request))
+			}
+		})
 	}
 }
 
@@ -175,8 +213,8 @@ func TestMapMetricsIdentityIgnoresDescriptiveFields(t *testing.T) {
 	dp.StartTimeUnixNano = 1
 	dp.Flags = 1
 
-	a := MapMetrics(base, testUpdatedAt).Gauge[0].SeriesID
-	b := MapMetrics(changed, testUpdatedAt.Add(time.Hour)).Gauge[0].SeriesID
+	a := MapMetrics(base, testUpdatedAt, nil).Gauge[0].SeriesID
+	b := MapMetrics(changed, testUpdatedAt.Add(time.Hour), nil).Gauge[0].SeriesID
 	if a != b {
 		t.Fatalf("descriptive fields, timestamps or values changed the SeriesID: %s != %s", a, b)
 	}
@@ -199,7 +237,7 @@ func TestMapMetricsRejectsUnsupportedData(t *testing.T) {
 			DataPoints: []*metricspb.SummaryDataPoint{{}},
 		}}},
 		&metricspb.Metric{Name: "no data"},
-	), testUpdatedAt)
+	), testUpdatedAt, nil)
 
 	if len(mapped.Series)+len(mapped.Gauge)+len(mapped.Sum) != 0 {
 		t.Fatalf("stored rows for unsupported data: %+v", mapped)
@@ -232,7 +270,7 @@ func TestMapMetricsSumTemporality(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			sum := sumMetric("s", numberPoint(ts, 1), numberPoint(ts, 2))
 			sum.GetSum().AggregationTemporality = tt.temporality
-			mapped := MapMetrics(testResourceMetrics(sum), testUpdatedAt)
+			mapped := MapMetrics(testResourceMetrics(sum), testUpdatedAt, nil)
 
 			if tt.wantStored {
 				if len(mapped.Sum) != 2 || len(mapped.Series) != 1 || mapped.Rejected.Total() != 0 {
@@ -272,7 +310,7 @@ func TestMapMetricsValidatesPoints(t *testing.T) {
 			Value: &metricspb.NumberDataPoint_AsDouble{AsDouble: 2}},
 		&metricspb.NumberDataPoint{Attributes: series("no recorded value"), TimeUnixNano: unixNanos(ts),
 			Flags: noRecordedValue},
-	)), testUpdatedAt)
+	)), testUpdatedAt, nil)
 
 	const wantMessage = "data point timestamp out of range (2 data points); " +
 		"data point without timestamp (1 data points); " +
@@ -310,7 +348,7 @@ func TestMapMetricsNoRecordedValueOverridesPayload(t *testing.T) {
 		Flags:        flags,
 		Value:        &metricspb.NumberDataPoint_AsInt{AsInt: 0},
 	}
-	mapped := MapMetrics(testResourceMetrics(gaugeMetric("g", gauge), sumMetric("s", sum)), testUpdatedAt)
+	mapped := MapMetrics(testResourceMetrics(gaugeMetric("g", gauge), sumMetric("s", sum)), testUpdatedAt, nil)
 	if len(mapped.Gauge) != 1 || len(mapped.Sum) != 1 || mapped.Rejected.Total() != 0 {
 		t.Fatalf("expected both markers to be stored, got %+v", mapped)
 	}
@@ -327,7 +365,7 @@ func TestMapMetricsObservationTimeRange(t *testing.T) {
 		numberPoint(last, 1),
 		numberPoint(last.Add(time.Nanosecond), 2),
 		numberPoint(time.Date(2150, 1, 1, 0, 0, 0, 0, time.UTC), 3),
-	)), testUpdatedAt)
+	)), testUpdatedAt, nil)
 	if len(mapped.Gauge) != 1 || len(mapped.Series) != 1 || mapped.Rejected.Total() != 2 {
 		t.Fatalf("expected only the last supported instant to be stored, got %+v", mapped)
 	}
@@ -345,7 +383,7 @@ func TestMapMetricsServiceNameUsesLastDuplicate(t *testing.T) {
 			attrs = append(attrs, kv("service.name", strValue(name)))
 		}
 		rms[0].Resource.Attributes = attrs
-		return MapMetrics(rms, testUpdatedAt)
+		return MapMetrics(rms, testUpdatedAt, nil)
 	}
 
 	duplicated := withServiceNames("old", "new").Series[0]
@@ -365,7 +403,7 @@ func TestMapMetricsServiceNameUsesLastDuplicate(t *testing.T) {
 func TestMapMetricsIntValues(t *testing.T) {
 	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	point := &metricspb.NumberDataPoint{TimeUnixNano: unixNanos(ts), Value: &metricspb.NumberDataPoint_AsInt{AsInt: -42}}
-	mapped := MapMetrics(testResourceMetrics(gaugeMetric("g", point)), testUpdatedAt)
+	mapped := MapMetrics(testResourceMetrics(gaugeMetric("g", point)), testUpdatedAt, nil)
 	if got := mapped.Gauge[0].Value; got != -42 {
 		t.Fatalf("Value = %v, want -42", got)
 	}
