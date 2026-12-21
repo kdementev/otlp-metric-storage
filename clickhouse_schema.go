@@ -47,10 +47,14 @@ const pointTableFlagsColumn = `
 
 // Using bare TimeUnix as the final sorting key disables hourly pruning
 // for time-only queries in ClickHouse 26.2. See TestTimeRangeQueriesPrune.
+//
+// ClickHouse deduplicates identical blocks within the configured window.
+// Later retries or different block boundaries can still produce duplicates.
 const pointTableSettings = `
 ) ENGINE = MergeTree
 PARTITION BY toDate(TimeUnix)
 ORDER BY (toStartOfHour(TimeUnix), SeriesID, toUnixTimestamp64Nano(TimeUnix))
+SETTINGS non_replicated_deduplication_window = 1000
 `
 
 const numberPointColumns = `

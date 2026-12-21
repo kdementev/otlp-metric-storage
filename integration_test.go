@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -19,11 +20,11 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/wait"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
-	commonpb "go.opentelemetry.io/proto/otlp/common/v1"
 	metricspb "go.opentelemetry.io/proto/otlp/metrics/v1"
-	resourcepb "go.opentelemetry.io/proto/otlp/resource/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -81,12 +82,11 @@ func newTestStore(t *testing.T) *ClickHouseMetricsStore {
 
 	store, err := NewClickHouseMetricsStore(ctx, testClickHouseConfig(database))
 	if err != nil {
-		t.Fatalf("connecting to database %s: %v", database, err)
+		t.Fatalf("connecting to %s: %v", database, err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-
 	if err := store.CreateTables(ctx); err != nil {
-		t.Fatalf("creating tables: %v", err)
+		t.Fatalf("creating tables in %s: %v", database, err)
 	}
 	return store
 }
@@ -613,8 +613,6 @@ func logCompression(t *testing.T, store *ClickHouseMetricsStore, table string) {
 }
 
 func TestGRPCToClickHouse(t *testing.T) {
-	t.Skip("enable once Export maps requests to series and data point rows")
-
 	store := newTestStore(t)
 	ctx := context.Background()
 
@@ -641,60 +639,123 @@ func TestGRPCToClickHouse(t *testing.T) {
 
 	client := colmetricspb.NewMetricsServiceClient(conn)
 
-	now := time.Now().UTC()
-	_, err = client.Export(ctx, &colmetricspb.ExportMetricsServiceRequest{
-		ResourceMetrics: []*metricspb.ResourceMetrics{
-			{
-				Resource: &resourcepb.Resource{
-					Attributes: []*commonpb.KeyValue{
-						{Key: "service.name", Value: &commonpb.AnyValue{Value: &commonpb.AnyValue_StringValue{StringValue: "e2e-service"}}},
-					},
-				},
-				ScopeMetrics: []*metricspb.ScopeMetrics{
-					{
-						Scope: &commonpb.InstrumentationScope{Name: "e2e-scope"},
-						Metrics: []*metricspb.Metric{
-							{
-								Name: "e2e.gauge",
-								Data: &metricspb.Metric_Gauge{
-									Gauge: &metricspb.Gauge{
-										DataPoints: []*metricspb.NumberDataPoint{
-											{
-												TimeUnixNano: uint64(now.UnixNano()),
-												Value:        &metricspb.NumberDataPoint_AsDouble{AsDouble: 99.9},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	})
+	first := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	second := first.Add(time.Minute)
+	day := UTCDay(first)
+
+	out, err := client.Export(ctx, &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: testResourceMetrics(
+		gaugeMetric("e2e.gauge", numberPoint(first, 99.9, kv("cpu", intValue(0)))),
+		sumMetric("e2e.sum", numberPoint(first, 7, kv("method", strValue("GET")))),
+		&metricspb.Metric{Name: "e2e.histogram", Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{
+			DataPoints: []*metricspb.HistogramDataPoint{{}},
+		}}},
+	)})
 	if err != nil {
 		t.Fatalf("exporting metrics via grpc: %v", err)
 	}
+	if got := out.GetPartialSuccess().GetRejectedDataPoints(); got != 1 {
+		t.Errorf("rejected %d data points, want the 1 histogram point", got)
+	}
 
-	var (
-		svcName    string
-		metricName string
-		value      float64
-	)
-	err = store.conn.QueryRow(ctx, `
-		SELECT s.ServiceName, s.MetricName, g.Value
+	// Same gauge series again: the series row is written a second time.
+	if _, err := client.Export(ctx, &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: testResourceMetrics(
+		gaugeMetric("e2e.gauge", numberPoint(second, 42, kv("cpu", intValue(0)))),
+	)}); err != nil {
+		t.Fatalf("exporting second gauge point via grpc: %v", err)
+	}
+	// Logical series: physical duplicates may already be merged away.
+	assertCount(t, store, "SELECT count() FROM "+seriesTable+" FINAL", 2)
+
+	// FINAL collapses the duplicate series rows, so each point joins once.
+	rows, err := store.conn.Query(ctx, `
+		SELECT s.ServiceName, s.MetricName, s.Attributes['cpu'], g.Value
 		FROM `+gaugeTable+` AS g
-		INNER JOIN `+seriesTable+` AS s ON s.SeriesID = g.SeriesID AND s.Day = toDate(g.TimeUnix)
-		WHERE s.MetricName = 'e2e.gauge'`,
-	).Scan(&svcName, &metricName, &value)
+		INNER JOIN (
+			SELECT Day, SeriesID, ServiceName, MetricName, Attributes
+			FROM `+seriesTable+` FINAL WHERE Day = $1
+		) AS s ON s.SeriesID = g.SeriesID AND s.Day = toDate(g.TimeUnix)
+		WHERE g.TimeUnix >= $2 AND g.TimeUnix < $3 AND s.MetricName = 'e2e.gauge'
+		ORDER BY g.TimeUnix`, day, first, second.Add(time.Minute))
 	if err != nil {
-		t.Fatalf("querying clickhouse: %v", err)
+		t.Fatalf("querying gauge points: %v", err)
 	}
-	if svcName != "e2e-service" {
-		t.Errorf("expected ServiceName=e2e-service, got %s", svcName)
+	defer rows.Close()
+	var values []float64
+	for rows.Next() {
+		var service, metric, cpu string
+		var value float64
+		if err := rows.Scan(&service, &metric, &cpu, &value); err != nil {
+			t.Fatalf("scanning gauge point: %v", err)
+		}
+		if service != "checkout" || cpu != "0" {
+			t.Errorf("gauge point joined to service %q, cpu %q; want checkout, 0", service, cpu)
+		}
+		values = append(values, value)
 	}
-	if value != 99.9 {
-		t.Errorf("expected Value=99.9, got %f", value)
+	if err := rows.Err(); err != nil {
+		t.Fatalf("reading gauge points: %v", err)
 	}
+	if !reflect.DeepEqual(values, []float64{99.9, 42}) {
+		t.Errorf("gauge values = %v, want [99.9 42]", values)
+	}
+
+	// The sum point is reachable through the series lookup.
+	var sum float64
+	if err := store.conn.QueryRow(ctx, `
+		SELECT Value FROM `+sumTable+`
+		WHERE TimeUnix >= $1 AND TimeUnix < $2 AND SeriesID IN (
+			SELECT SeriesID FROM `+seriesTable+`
+			WHERE Day = $3 AND MetricName = 'e2e.sum' AND Attributes['method'] = 'GET')`,
+		first, second, day,
+	).Scan(&sum); err != nil {
+		t.Fatalf("querying sum point: %v", err)
+	}
+	if sum != 7 {
+		t.Errorf("sum value = %v, want 7", sum)
+	}
+}
+
+// failOnceStore fails the first sum insert, then behaves like the real store.
+type failOnceStore struct {
+	*ClickHouseMetricsStore
+	sumFailed bool
+}
+
+func (s *failOnceStore) InsertSum(ctx context.Context, rows []NumberPointRow) error {
+	if !s.sumFailed {
+		s.sumFailed = true
+		return errors.New("injected sum insert failure")
+	}
+	return s.ClickHouseMetricsStore.InsertSum(ctx, rows)
+}
+
+// A client retries the whole request after a partial write. The gauge points
+// stored by the failed attempt must not be stored again.
+func TestExportRetryAfterPartialWrite(t *testing.T) {
+	store := newTestStore(t)
+	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store})
+	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
+	request := exportRequest(
+		gaugeMetric("g", numberPoint(ts, 1), numberPoint(ts.Add(time.Minute), 2)),
+		sumMetric("s", numberPoint(ts, 5)),
+	)
+
+	if _, err := server.Export(t.Context(), request); status.Code(err) != codes.Unavailable {
+		t.Fatalf("first attempt: error = %v, want code Unavailable", err)
+	}
+	assertCount(t, store, "SELECT count() FROM "+gaugeTable, 2)
+	assertCount(t, store, "SELECT count() FROM "+sumTable, 0)
+
+	if _, err := server.Export(t.Context(), request); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	assertCount(t, store, "SELECT count() FROM "+gaugeTable, 2)
+	assertCount(t, store, "SELECT count() FROM "+sumTable, 1)
+
+	// Deduplication compares whole blocks, not series and timestamp: a
+	// different observation for the same series and timestamp is kept.
+	if _, err := server.Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(ts, 3)))); err != nil {
+		t.Fatalf("export with a different value: %v", err)
+	}
+	assertCount(t, store, "SELECT count() FROM "+gaugeTable, 3)
 }
