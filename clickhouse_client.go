@@ -9,39 +9,83 @@ import (
 	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
 
-// GaugeRow represents a single gauge data point for ClickHouse insertion.
-type GaugeRow struct {
-	ResourceAttributes    map[string]string
-	ResourceSchemaUrl     string
-	ScopeName             string
-	ScopeVersion          string
-	ScopeAttributes       map[string]string
-	ScopeDroppedAttrCount uint32
-	ScopeSchemaUrl        string
-	ServiceName           string
-	MetricName            string
-	MetricDescription     string
-	MetricUnit            string
-	Attributes            map[string]string
-	StartTimeUnix         time.Time
-	TimeUnix              time.Time
-	Value                 float64
-	Flags                 uint32
-}
+// MetricType mirrors the ClickHouse MetricType enum.
+type MetricType int8
 
-// SumRow represents a single sum data point for ClickHouse insertion.
-type SumRow struct {
-	GaugeRow
-	AggregationTemporality int32
+const (
+	MetricTypeGauge                MetricType = 1
+	MetricTypeSum                  MetricType = 2
+	MetricTypeHistogram            MetricType = 3
+	MetricTypeExponentialHistogram MetricType = 4
+	MetricTypeSummary              MetricType = 5
+)
+
+// AggregationTemporality matches the OTLP and ClickHouse enum values.
+type AggregationTemporality int8
+
+const (
+	AggregationTemporalityUnspecified AggregationTemporality = 0
+	AggregationTemporalityDelta       AggregationTemporality = 1
+	AggregationTemporalityCumulative  AggregationTemporality = 2
+)
+
+// SeriesRow describes a series for one active UTC day.
+type SeriesRow struct {
+	// Use UTCDay for the point timestamp. The driver encodes Date in the supplied time zone.
+	Day      time.Time
+	SeriesID SeriesID
+
+	// Series identity.
+	MetricName             string
+	ServiceName            string
+	MetricType             MetricType
+	MetricUnit             string
+	AggregationTemporality AggregationTemporality
 	IsMonotonic            bool
+	ResourceAttributes     map[string]string
+	ScopeName              string
+	ScopeVersion           string
+	ScopeAttributes        map[string]string
+	Attributes             map[string]string
+
+	// Descriptive metadata excluded from SeriesID.
+	MetricDescription     string
+	ResourceSchemaURL     string
+	ScopeSchemaURL        string
+	ScopeDroppedAttrCount uint32
+	UpdatedAt             time.Time
 }
 
-// MetricsStore defines the interface for storing metrics in ClickHouse.
+// NumberPointRow is one gauge or sum data point.
+type NumberPointRow struct {
+	SeriesID      SeriesID
+	StartTimeUnix time.Time
+	TimeUnix      time.Time
+	Value         float64
+	Flags         uint32
+}
+
+// UTCDay returns midnight at the start of t's UTC day.
+func UTCDay(t time.Time) time.Time {
+	y, m, d := t.UTC().Date()
+	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
+}
+
+// MetricsStore persists series metadata and data points.
 type MetricsStore interface {
 	CreateTables(ctx context.Context) error
-	InsertGauge(ctx context.Context, rows []GaugeRow) error
-	InsertSum(ctx context.Context, rows []SumRow) error
+	InsertSeries(ctx context.Context, rows []SeriesRow) error
+	InsertGauge(ctx context.Context, rows []NumberPointRow) error
+	InsertSum(ctx context.Context, rows []NumberPointRow) error
 	Close() error
+}
+
+// ClickHouseConfig configures the ClickHouse connection.
+type ClickHouseConfig struct {
+	Addr     string
+	Database string
+	Username string
+	Password string
 }
 
 // ClickHouseMetricsStore implements MetricsStore using a ClickHouse connection.
@@ -49,14 +93,14 @@ type ClickHouseMetricsStore struct {
 	conn driver.Conn
 }
 
-// NewClickHouseMetricsStore creates a new ClickHouseMetricsStore connected to the given address.
-func NewClickHouseMetricsStore(ctx context.Context, addr string, database string, username string, password string) (*ClickHouseMetricsStore, error) {
+// NewClickHouseMetricsStore connects to ClickHouse and verifies the connection.
+func NewClickHouseMetricsStore(ctx context.Context, cfg ClickHouseConfig) (*ClickHouseMetricsStore, error) {
 	conn, err := clickhouse.Open(&clickhouse.Options{
-		Addr: []string{addr},
+		Addr: []string{cfg.Addr},
 		Auth: clickhouse.Auth{
-			Database: database,
-			Username: username,
-			Password: password,
+			Database: cfg.Database,
+			Username: cfg.Username,
+			Password: cfg.Password,
 		},
 		Settings: clickhouse.Settings{
 			"max_execution_time": 60,
@@ -73,16 +117,9 @@ func NewClickHouseMetricsStore(ctx context.Context, addr string, database string
 	return &ClickHouseMetricsStore{conn: conn}, nil
 }
 
-// CreateTables executes DDL for all 5 metric tables.
+// CreateTables creates missing tables without altering existing ones.
 func (s *ClickHouseMetricsStore) CreateTables(ctx context.Context) error {
-	ddls := []string{
-		createGaugeTableSQL,
-		createSumTableSQL,
-		createHistogramTableSQL,
-		createExponentialHistogramTableSQL,
-		createSummaryTableSQL,
-	}
-	for _, ddl := range ddls {
+	for _, ddl := range schemaDDL() {
 		if err := s.conn.Exec(ctx, ddl); err != nil {
 			return fmt.Errorf("creating table: %w", err)
 		}
@@ -90,68 +127,86 @@ func (s *ClickHouseMetricsStore) CreateTables(ctx context.Context) error {
 	return nil
 }
 
-// InsertGauge batch-inserts gauge rows into otel_metrics_gauge.
-func (s *ClickHouseMetricsStore) InsertGauge(ctx context.Context, rows []GaugeRow) error {
-	batch, err := s.conn.PrepareBatch(ctx, "INSERT INTO otel_metrics_gauge")
-	if err != nil {
-		return fmt.Errorf("preparing gauge batch: %w", err)
+// InsertSeries writes a batch of series. During merges, ClickHouse keeps
+// the latest UpdatedAt for each (Day, SeriesID).
+func (s *ClickHouseMetricsStore) InsertSeries(ctx context.Context, rows []SeriesRow) error {
+	if len(rows) == 0 {
+		return nil
 	}
-	for _, r := range rows {
+	batch, err := s.conn.PrepareBatch(ctx, "INSERT INTO "+seriesTable+` (
+		Day, SeriesID, MetricName, ServiceName, MetricType, MetricUnit,
+		AggregationTemporality, IsMonotonic, ResourceAttributes, ScopeName,
+		ScopeVersion, ScopeAttributes, Attributes, MetricDescription,
+		ResourceSchemaUrl, ScopeSchemaUrl, ScopeDroppedAttrCount, UpdatedAt)`)
+	if err != nil {
+		return fmt.Errorf("preparing series batch: %w", err)
+	}
+	// Release the connection if Append fails.
+	defer func() { _ = batch.Abort() }()
+
+	for i := range rows {
+		r := &rows[i]
 		if err := batch.Append(
+			r.Day,
+			r.SeriesID[:],
+			r.MetricName,
+			r.ServiceName,
+			int8(r.MetricType),
+			r.MetricUnit,
+			int8(r.AggregationTemporality),
+			r.IsMonotonic,
 			r.ResourceAttributes,
-			r.ResourceSchemaUrl,
 			r.ScopeName,
 			r.ScopeVersion,
 			r.ScopeAttributes,
-			r.ScopeDroppedAttrCount,
-			r.ScopeSchemaUrl,
-			r.ServiceName,
-			r.MetricName,
-			r.MetricDescription,
-			r.MetricUnit,
 			r.Attributes,
-			r.StartTimeUnix,
-			r.TimeUnix,
-			r.Value,
-			r.Flags,
+			r.MetricDescription,
+			r.ResourceSchemaURL,
+			r.ScopeSchemaURL,
+			r.ScopeDroppedAttrCount,
+			r.UpdatedAt,
 		); err != nil {
-			return fmt.Errorf("appending gauge row: %w", err)
+			return fmt.Errorf("appending series row %s: %w", r.SeriesID, err)
 		}
 	}
-	return batch.Send()
+	if err := batch.Send(); err != nil {
+		return fmt.Errorf("sending series batch: %w", err)
+	}
+	return nil
 }
 
-// InsertSum batch-inserts sum rows into otel_metrics_sum.
-func (s *ClickHouseMetricsStore) InsertSum(ctx context.Context, rows []SumRow) error {
-	batch, err := s.conn.PrepareBatch(ctx, "INSERT INTO otel_metrics_sum")
-	if err != nil {
-		return fmt.Errorf("preparing sum batch: %w", err)
+// InsertGauge batch-inserts gauge data points.
+func (s *ClickHouseMetricsStore) InsertGauge(ctx context.Context, rows []NumberPointRow) error {
+	return s.insertNumberPoints(ctx, gaugeTable, rows)
+}
+
+// InsertSum batch-inserts sum data points.
+func (s *ClickHouseMetricsStore) InsertSum(ctx context.Context, rows []NumberPointRow) error {
+	return s.insertNumberPoints(ctx, sumTable, rows)
+}
+
+func (s *ClickHouseMetricsStore) insertNumberPoints(ctx context.Context, table string, rows []NumberPointRow) error {
+	if len(rows) == 0 {
+		return nil
 	}
-	for _, r := range rows {
-		if err := batch.Append(
-			r.ResourceAttributes,
-			r.ResourceSchemaUrl,
-			r.ScopeName,
-			r.ScopeVersion,
-			r.ScopeAttributes,
-			r.ScopeDroppedAttrCount,
-			r.ScopeSchemaUrl,
-			r.ServiceName,
-			r.MetricName,
-			r.MetricDescription,
-			r.MetricUnit,
-			r.Attributes,
-			r.StartTimeUnix,
-			r.TimeUnix,
-			r.Value,
-			r.Flags,
-			r.AggregationTemporality,
-			r.IsMonotonic,
-		); err != nil {
-			return fmt.Errorf("appending sum row: %w", err)
+	batch, err := s.conn.PrepareBatch(ctx,
+		"INSERT INTO "+table+" (SeriesID, StartTimeUnix, TimeUnix, Value, Flags)")
+	if err != nil {
+		return fmt.Errorf("preparing %s batch: %w", table, err)
+	}
+	// Release the connection if Append fails.
+	defer func() { _ = batch.Abort() }()
+
+	for i := range rows {
+		r := &rows[i]
+		if err := batch.Append(r.SeriesID[:], r.StartTimeUnix, r.TimeUnix, r.Value, r.Flags); err != nil {
+			return fmt.Errorf("appending %s row for series %s: %w", table, r.SeriesID, err)
 		}
 	}
-	return batch.Send()
+	if err := batch.Send(); err != nil {
+		return fmt.Errorf("sending %s batch: %w", table, err)
+	}
+	return nil
 }
 
 // Close closes the underlying ClickHouse connection.

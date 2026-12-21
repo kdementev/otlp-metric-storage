@@ -5,6 +5,8 @@ import (
 	"log/slog"
 
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type dash0MetricsServiceServer struct {
@@ -22,19 +24,9 @@ func (m *dash0MetricsServiceServer) Export(ctx context.Context, request *colmetr
 	slog.DebugContext(ctx, "Received ExportMetricsServiceRequest")
 	metricsReceivedCounter.Add(ctx, 1)
 
-	if m.store != nil {
-		rm := request.GetResourceMetrics()
-
-		if gaugeRows := MapGaugeRows(rm); len(gaugeRows) > 0 {
-			if err := m.store.InsertGauge(ctx, gaugeRows); err != nil {
-				return nil, err
-			}
-		}
-		if sumRows := MapSumRows(rm); len(sumRows) > 0 {
-			if err := m.store.InsertSum(ctx, sumRows); err != nil {
-				return nil, err
-			}
-		}
+	// TODO: Persist series and data points before acknowledging exports.
+	if n := countDataPoints(request.GetResourceMetrics()); n > 0 {
+		return nil, status.Errorf(codes.Unimplemented, "persisting metrics is not implemented yet; %d data points not stored", n)
 	}
 
 	return &colmetricspb.ExportMetricsServiceResponse{}, nil
