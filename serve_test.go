@@ -60,7 +60,7 @@ func startServer(t *testing.T, store MetricsStore, maxConcurrentExports int, tim
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &runningServer{listener: bufconn.Listen(1 << 20), shutdown: cancel, done: make(chan error, 1)}
 	grpcServer := newGRPCServer(maxConcurrentExports)
-	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer("test", store, 10))
+	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer(store, 10))
 	go func() { s.done <- serve(ctx, grpcServer, failingListener{s.listener}, timeout) }()
 	t.Cleanup(func() {
 		cancel()
