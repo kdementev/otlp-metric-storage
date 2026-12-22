@@ -10,38 +10,24 @@ in the OTLP response.
 
 ## Quick start
 
-You need Go 1.26 or later and Docker.
+You need Docker with Compose. Ports 4317 and 9000 must be free.
 
-Start ClickHouse and wait for it to accept queries.
+Build the service and start it with ClickHouse. It creates its tables and listens on `localhost:4317`.
 
 ```shell
-docker run -d --name otlp-clickhouse -p 127.0.0.1:9000:9000 \
-  -e CLICKHOUSE_PASSWORD=test clickhouse/clickhouse-server:26.2
-for i in $(seq 60); do
-  docker exec otlp-clickhouse clickhouse-client --query 'SELECT 1' 2>/dev/null && break
-  sleep 1
-done
+docker compose up --build --detach --wait
 ```
 
-This prints `1` once ClickHouse is ready. If it does not, check `docker logs otlp-clickhouse`.
-
-Start the service. It creates its tables and listens on `localhost:4317`.
+Send 20 gauge points with OpenTelemetry's load generator.
 
 ```shell
-CLICKHOUSE_PASSWORD=test go run .
-```
-
-In another terminal, send 20 gauge points with OpenTelemetry's load generator.
-
-```shell
-go run github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@v0.167.0 metrics \
-  --otlp-insecure --otlp-endpoint localhost:4317 --metric-type Gauge --metrics 20 --rate 10 --service checkout
+docker compose run --rm telemetrygen
 ```
 
 Open the ClickHouse SQL prompt.
 
 ```shell
-docker exec -it otlp-clickhouse clickhouse-client
+docker compose exec clickhouse clickhouse-client
 ```
 
 Run this check within 15 minutes. On a fresh database, expect **20 points, 1 series and 1 metadata row**.
@@ -56,12 +42,34 @@ FROM otel_metrics_gauge
 WHERE TimeUnix >= start AND TimeUnix < finish
 ```
 
-Try the [example queries](#example-queries) to see the points with their metadata. To clean up, exit the SQL prompt,
-stop the service with Ctrl+C, then remove ClickHouse and its data.
+Try the [example queries](#example-queries) to see the points with their metadata. `docker compose logs server` shows
+the service's own logs, metrics and traces.
+
+To clean up, exit the SQL prompt, then remove the containers and the stored data.
 
 ```shell
-docker rm -fv otlp-clickhouse
+docker compose down --volumes
 ```
+
+### Running from source
+
+With Go 1.26 or later, you can run the service directly and use Compose only for ClickHouse. Stop the `server`
+container first if it is running, since both use port 4317.
+
+```shell
+docker compose up --detach --wait clickhouse
+CLICKHOUSE_PASSWORD=test go run .
+```
+
+In another terminal, send points to it from the host. The Compose `telemetrygen` service would start the `server`
+container and conflict on port 4317.
+
+```shell
+go run github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@v0.167.0 metrics \
+  --otlp-insecure --otlp-endpoint localhost:4317 --metric-type Gauge --metrics 20 --rate 10 --service checkout
+```
+
+Stop the service with Ctrl+C.
 
 ## Configuration
 

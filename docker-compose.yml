@@ -1,0 +1,56 @@
+# Local demo setup. The password is not a secret, and ports are only
+# reachable from this machine.
+name: otlp-metric-storage
+
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:26.2
+    environment:
+      CLICKHOUSE_PASSWORD: test
+    ports:
+      - "127.0.0.1:9000:9000"
+    volumes:
+      - clickhouse-data:/var/lib/clickhouse
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--query", "SELECT 1"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  server:
+    build: .
+    command: ["-clickhouseAddr=clickhouse:9000"]
+    environment:
+      CLICKHOUSE_PASSWORD: test
+    ports:
+      - "127.0.0.1:4317:4317"
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    # Healthy once tables are created and checked and the server accepts calls.
+    healthcheck:
+      test: ["CMD", "/server", "-healthCheck"]
+      interval: 2s
+      timeout: 5s
+      retries: 15
+    # Longer than -shutdownTimeout, so exports in progress can finish.
+    stop_grace_period: 30s
+
+  # Sends 20 gauge points: docker compose run --rm telemetrygen
+  telemetrygen:
+    image: ghcr.io/open-telemetry/opentelemetry-collector-contrib/telemetrygen:v0.167.0
+    profiles: ["demo"]
+    command:
+      - metrics
+      - --otlp-insecure
+      - --otlp-endpoint=server:4317
+      - --metric-type=Gauge
+      - --metrics=20
+      - --rate=10
+      - --service=checkout
+    depends_on:
+      server:
+        condition: service_healthy
+
+volumes:
+  clickhouse-data:
