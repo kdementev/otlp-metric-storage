@@ -1,63 +1,241 @@
-# OTLP Metric Storage (Go)
+# OTLP Metric Storage
 
-## Introduction
-This take-home assignment is designed to give you an opportunity to demonstrate your skills and experience in
-building a small backend application. We expect you to spend 3-4 hours on this assignment (using AI coding agents).
-If you find yourself spending more time than that, please stop and submit what you have. We are not looking for a
-complete solution, but rather a demonstration of your skills and experience.
+A Go service that receives OpenTelemetry metrics over OTLP/gRPC and stores them in ClickHouse. Points in the same
+series share one logical metadata row per UTC day.
 
-To submit your solution, please create a public GitHub repository and send us the link. Please include a `README.md` file
-with instructions on how to run your application.
+This is a solution to the take-home assignment in [ASSIGNMENT.md](ASSIGNMENT.md).
 
-## Overview
-The goal of this assignment is to build a simple backend application that receives [metric datapoints](https://opentelemetry.io/docs/concepts/signals/metrics/)
-on a gRPC endpoint and processes them, before storing in ClickHouse.
-Current state is that we have a gRPC endpoint for receiving metrics, and Gauge and Sum type get correctly converted to
-records and inserted into ClickHouse. This is tested with both unit- and integration-tests.
+The service stores **gauges and sums**. It reports histogram, exponential histogram and summary points as rejected
+in the OTLP response.
 
-What we're looking for is to extract meta-data about the metrics into a separate table, which will then act as a 'lookup'
-table, and that actual data-points just get stored as value + timestamp and with a reference to the lookup table.
+## Quick start
 
-Think about and keep in mind the following things:
-- How to do the reference between tables?
-- How to efficiently store the meta-data in ClickHouse?
-- All data should be stored in such a way that full table scans are never needed, under the assumption data always gets queried for a specific time-frame
-- Other than time-frame, there are no other mandatory filters for querying
-- While you can assume cardinality of the metrics is 'low', e.g. Resources (Attributes) are likely to change over time 
+You need Go 1.26 or later and Docker.
 
-Your solution should take into account high throughput, both in number of messages and the number of metrics / data-points per message.
+Start ClickHouse and wait for it to accept queries.
 
-Feel free to use the existing scaffoling in this folder. Of course, you can also change anything else as you see fit.
+```shell
+docker run -d --name otlp-clickhouse -p 127.0.0.1:9000:9000 \
+  -e CLICKHOUSE_PASSWORD=test clickhouse/clickhouse-server:26.2
+for i in $(seq 60); do
+  docker exec otlp-clickhouse clickhouse-client --query 'SELECT 1' 2>/dev/null && break
+  sleep 1
+done
+```
 
-## Technology Constraints
-- Your Go program should compile using standard Go SDK, and be compatible with Go 1.26.
-- Use any additional libraries you want and need.
+This prints `1` once ClickHouse is ready. If it does not, check `docker logs otlp-clickhouse`.
 
-## Notes
-- As this assignment is for the role of a Staff / Senior Product Engineer, we expect you to pay some attention to maintainability and operability of the solution. For example:
-  - Consistent terminology usage
-  - Validation of the behaviour
-  - Include signals / events to help in debugging
-- Assume that this application will be deployed to production. Build it accordingly.
+Start the service. It creates its tables and listens on `localhost:4317`.
 
-## Usage
+```shell
+CLICKHOUSE_PASSWORD=test go run .
+```
 
-Build the application:
+In another terminal, send 20 gauge points with OpenTelemetry's load generator.
+
+```shell
+go run github.com/open-telemetry/opentelemetry-collector-contrib/cmd/telemetrygen@v0.167.0 metrics \
+  --otlp-insecure --otlp-endpoint localhost:4317 --metric-type Gauge --metrics 20 --rate 10 --service checkout
+```
+
+Open the ClickHouse SQL prompt.
+
+```shell
+docker exec -it otlp-clickhouse clickhouse-client
+```
+
+Run this check within 15 minutes. On a fresh database, expect **20 points, 1 series and 1 metadata row**.
+If the run crosses midnight UTC, the same series has two daily metadata rows.
+
+```sql
+WITH now64(9, 'UTC') AS finish, finish - INTERVAL 15 MINUTE AS start
+SELECT count() AS Points, uniqExact(SeriesID) AS Series,
+       (SELECT count() FROM otel_metrics_series FINAL
+        WHERE Day BETWEEN toDate(start) AND toDate(finish)) AS MetadataRows
+FROM otel_metrics_gauge
+WHERE TimeUnix >= start AND TimeUnix < finish
+```
+
+Try the [example queries](#example-queries) to see the points with their metadata. To clean up, exit the SQL prompt,
+stop the service with Ctrl+C, then remove ClickHouse and its data.
+
+```shell
+docker rm -fv otlp-clickhouse
+```
+
+## Configuration
+
+Set the ClickHouse password through `CLICKHOUSE_PASSWORD`. The remaining settings are command-line flags.
+
+| Flag                     | Default          | Purpose                                                                      |
+|--------------------------|------------------|------------------------------------------------------------------------------|
+| `-listenAddr`            | `localhost:4317` | gRPC listen address                                                          |
+| `-clickhouseAddr`        | `localhost:9000` | ClickHouse native protocol address                                           |
+| `-clickhouseDatabase`    | `default`        | Database, which must already exist                                           |
+| `-clickhouseUser`        | `default`        | ClickHouse user                                                              |
+| `-maxConcurrentExports`  | `128`            | Concurrent exports, each using up to two ClickHouse connections              |
+| `-maxReceiveMessageSize` | `16777216`       | Largest accepted request in bytes                                            |
+| `-seriesCacheSize`       | `1048576`        | Series per generation (about 160 MiB for two full generations by default)     |
+| `-shutdownTimeout`       | `20s`            | Time for exports in progress to finish on shutdown before they are canceled  |
+
+## Data model
+
+Join each point to its metadata on `SeriesID` and `Day = toDate(TimeUnix)`. The day comes from the observation
+timestamp in UTC, even when a point arrives late.
+
+```text
+                    otel_metrics_series
+                   Day, SeriesID, UpdatedAt
+             MetricName, ServiceName, MetricUnit, ...
+        ResourceAttributes, ScopeAttributes, Attributes
+                              │
+               ┌──────────────┴──────────────┐
+       otel_metrics_gauge             otel_metrics_sum
+       SeriesID, TimeUnix             SeriesID, TimeUnix
+       StartTimeUnix                  StartTimeUnix
+       Value, Flags                   Value, Flags
+```
+
+**Series identity.** Each instance computes the same 128-bit XXH3 hash from resource and scope attributes, scope name
+and version, metric name, type, unit, temporality, monotonicity and point attributes. Changing a resource attribute
+starts a new series. Attribute types matter for hashing, so `200` and `"200"` yield different IDs even though both
+values are stored as strings.
+
+**Metadata updates.** A description, schema URL or scope dropped-attribute count can change without changing the ID.
+`ReplacingMergeTree(UpdatedAt)` keeps the highest version during merges. Use `FINAL` when joining to avoid duplicate
+matches before a merge.
+
+## Time-range query pruning
+
+Point tables use daily UTC partitions and sort by hour, then series. A time filter alone can skip other days and
+unrelated hours. The lookup table uses monthly partitions and sorts by day. ClickHouse reads groups of rows called
+granules, so a read can include rows just outside the requested range.
+
+On ClickHouse 26.2, a one-hour time filter skipped **96.3% of the gauge granules** in
+[TestTimeRangeQueriesPrune](integration_test.go). The test generated 864,000 gauge points for 200 series over
+three days. The metadata table held 10,000 series per day over 25 days.
+
+| Query | Granules selected | Granules skipped |
+|---|---:|---:|
+| Gauge points for one hour, time filter only | 4 / 108 | 96.3% |
+| Gauge points for the same hour, two series | 3 / 108 | 97.2% |
+| Series metadata for one day | 2 / 31 | 93.5% |
+
+The test uses `EXPLAIN json = 1, indexes = 1` to count selected granules. Results depend on data distribution and
+part sizes. To reproduce them, run the test with Docker running.
+
+```shell
+go test -tags integration -run '^TestTimeRangeQueriesPrune$' -count=1 -v .
+```
+
+## Example queries
+
+**Latest gauges.** Filter points by time alone and limit the lookup to the same UTC days.
+
+```sql
+WITH now64(9, 'UTC') AS finish, finish - INTERVAL 15 MINUTE AS start
+SELECT p.TimeUnix, s.ServiceName, s.MetricName, s.Attributes, p.Value
+FROM otel_metrics_gauge AS p
+INNER JOIN
+(
+    SELECT Day, SeriesID, ServiceName, MetricName, Attributes
+    FROM otel_metrics_series FINAL
+    WHERE Day BETWEEN toDate(start) AND toDate(finish)
+) AS s ON s.SeriesID = p.SeriesID AND s.Day = toDate(p.TimeUnix)
+WHERE p.TimeUnix >= start AND p.TimeUnix < finish
+ORDER BY p.TimeUnix DESC
+LIMIT 10
+```
+
+**Minute averages.** The `IN` filter lets ClickHouse use the series portion of the sorting key. The flags filter
+excludes missing-value markers. After the quick start, the `Points` column should sum to 20.
+
+```sql
+WITH now64(9, 'UTC') AS finish, finish - INTERVAL 1 HOUR AS start, selected AS
+(
+    SELECT Day, SeriesID, ServiceName
+    FROM otel_metrics_series FINAL
+    WHERE Day BETWEEN toDate(start) AND toDate(finish)
+      AND MetricName = 'gen'
+      AND MetricType = 'gauge'
+      AND ResourceAttributes['service.name'] = 'checkout'
+)
+SELECT toStartOfMinute(p.TimeUnix) AS Minute, s.ServiceName, avg(p.Value) AS Average, count() AS Points
+FROM otel_metrics_gauge AS p
+INNER JOIN selected AS s ON s.SeriesID = p.SeriesID AND s.Day = toDate(p.TimeUnix)
+WHERE p.TimeUnix >= start AND p.TimeUnix < finish
+  AND p.SeriesID IN (SELECT SeriesID FROM selected)
+  AND bitAnd(p.Flags, 1) = 0
+GROUP BY Minute, s.ServiceName
+ORDER BY Minute
+```
+
+**Metric catalogue.** Count distinct series registered yesterday or today. Metadata can exist even if a point insert
+failed. For exact activity, count series in the point tables.
+
+```sql
+SELECT MetricName, MetricType, MetricUnit, uniqExact(SeriesID) AS Series
+FROM otel_metrics_series
+WHERE Day >= toDate(now('UTC') - INTERVAL 1 DAY) AND Day <= toDate(now('UTC'))
+GROUP BY MetricName, MetricType, MetricUnit
+ORDER BY Series DESC
+```
+
+`SeriesID` is binary. Use `lower(hex(SeriesID))` to print it.
+
+## Ingestion and delivery guarantees
+
+- **Startup.** The service creates missing tables and rejects incompatible engines, keys, required columns or
+  deduplication windows. It leaves existing tables unchanged.
+- **Validation.** OTLP `PartialSuccess` reports rejected points and reasons. Points require a valid timestamp and
+  value, and sums require a valid temporality. The service stores `NaN` for points flagged `NO_RECORDED_VALUE`,
+  even when the value is absent.
+- **Series cache.** Each instance usually skips unchanged metadata for the day. Restarts, evictions, failed writes
+  and overlapping exports can cause rewrites.
+- **Acknowledgement.** The service confirms series writes first, then writes gauges and sums concurrently. It waits
+  for ClickHouse to flush all accepted points before replying. A crash can leave a partially stored export.
+- **Retries.** Each point table deduplicates identical inserts within its configured window. A retry outside that
+  window can duplicate points.
+- **Overload and errors.** Calls can wait for a stream on a busy connection. Exceeding the process-wide limit or
+  encountering a storage failure returns `UNAVAILABLE`, which clients can retry. Cancellation returns `CANCELLED`
+  and a missed deadline returns `DEADLINE_EXCEEDED`.
+- **Shutdown.** SIGINT or SIGTERM stops new exports and waits for those in progress. After `-shutdownTimeout` the
+  service cancels any that remain, then closes its ClickHouse connections.
+- **Telemetry.** The OpenTelemetry SDK writes service logs, metrics and traces to standard output.
+
+## Design decisions
+
+| Decision | Trade-off |
+|---|---|
+| One metadata table | Repeating some resource and scope attributes keeps lookups to one join. |
+| 128-bit series hash | Each point carries a 16-byte reference. Writers need no ID allocation, and collisions are less likely than with 64 bits. |
+| Daily series rows | Repeating metadata across days lets time filters use the primary key. |
+| Hour before series in the point key | Time-only queries can skip hours. A single-series query may still read other series in each hour. |
+| ClickHouse batching | With `async_insert`, concurrent inserts can share a flush while retaining per-insert deduplication. Each write waits for that flush, typically 50–200 ms. |
+
+## Known limitations
+
+- **Metric coverage.** Histogram, exponential histogram and summary tables exist but receive no writes. Exemplars are ignored.
+- **Numeric precision.** Gauge and sum values use `Float64`. Integers with magnitude above 2⁵³ can lose precision.
+- **Retention.** There is no automatic expiry. Keep monthly metadata partitions until all referencing daily point
+  partitions have expired or been removed.
+- **Deployment.** Tested on single-node ClickHouse 26.2. Startup rejects replicated and shared engines, including those
+  used by ClickHouse Cloud. There are no automatic schema migrations.
+- **Late retries.** The default window of 10,000 inserts per point table covers about 10 seconds at 1,000 inserts per
+  second. Larger windows are supported.
+- **Several instances.** Independent caches can leave descriptive fields stale until the next UTC day.
+- **Timestamps.** The service accepts past and future observations through 2106-02-07 06:28:15 UTC.
+- **Security.** OTLP clients are unauthenticated. Both connections use plaintext. XXH3 offers no protection against
+  deliberate collisions between tenants.
+
+## Building and testing
+
 ```shell
 go build ./...
+go test ./...                      # unit tests
+go test -race ./...
+go test -tags integration ./...    # needs Docker; starts its own ClickHouse
 ```
 
-Run the application:
-```shell
-go run ./...
-```
-
-Run tests
-```shell
-go test ./...
-```
-
-## References
-
-- [OpenTelemetry Metrics](https://opentelemetry.io/docs/concepts/signals/metrics/)
-- [OpenTelemetry Protocol (OTLP)](https://github.com/open-telemetry/opentelemetry-proto)
+The integration tests cover the path from gRPC to ClickHouse, retry deduplication, startup checks, and that time-range
+queries read only part of the data. `make` has shortcuts for the common commands.
