@@ -107,6 +107,10 @@ func TestMapMetricsMixedRequest(t *testing.T) {
 		if s.MetricType != MetricTypeGauge || s.MetricName != "system.cpu.utilization" {
 			t.Errorf("gauge point resolves to series %q of type %d", s.MetricName, s.MetricType)
 		}
+		if s.IsMonotonic || s.AggregationTemporality != AggregationTemporalityUnspecified {
+			t.Errorf("gauge series has IsMonotonic = %t, AggregationTemporality = %d; want false and unspecified",
+				s.IsMonotonic, s.AggregationTemporality)
+		}
 	}
 	sum := seriesFor(t, mapped, mapped.Sum[0])
 	want := SeriesRow{

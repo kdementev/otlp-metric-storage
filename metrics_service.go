@@ -16,7 +16,6 @@ import (
 )
 
 type dash0MetricsServiceServer struct {
-	addr   string
 	store  MetricsStore
 	series *seriesCache
 
@@ -25,9 +24,8 @@ type dash0MetricsServiceServer struct {
 	colmetricspb.UnimplementedMetricsServiceServer
 }
 
-func newServer(addr string, store MetricsStore, seriesCacheSize int) colmetricspb.MetricsServiceServer {
+func newServer(store MetricsStore, seriesCacheSize int) colmetricspb.MetricsServiceServer {
 	return &dash0MetricsServiceServer{
-		addr:        addr,
 		store:       store,
 		series:      newSeriesCache(seriesCacheSize),
 		instruments: defaultInstruments,

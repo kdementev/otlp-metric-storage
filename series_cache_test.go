@@ -85,6 +85,25 @@ func TestSeriesCacheFailedWriteIsNotCached(t *testing.T) {
 	}
 }
 
+// ClickHouse may have stored the update despite the error, so the cached row can
+// no longer be trusted.
+func TestSeriesCacheFailedUpdateDropsCachedRow(t *testing.T) {
+	a, b := cachedRow(1, cacheDay, "A"), cachedRow(1, cacheDay, "B")
+	for name, rotate := range map[string]bool{"current generation": false, "previous generation": true} {
+		t.Run(name, func(t *testing.T) {
+			c := newSeriesCache(1)
+			write(t, c, a, true)
+			if rotate {
+				write(t, c, cachedRow(2, cacheDay, ""), true)
+			}
+			write(t, c, b, false)
+			if skips(c, a) {
+				t.Error("A was skipped after a failed update to B")
+			}
+		})
+	}
+}
+
 func TestSeriesCacheVersionsIncrease(t *testing.T) {
 	c := newSeriesCache(10)
 	now := cacheDay.Add(time.Hour)
@@ -156,13 +175,16 @@ func TestSeriesCacheOverlappingWrites(t *testing.T) {
 	})
 
 	t.Run("newest write fails", func(t *testing.T) {
-		c := newSeriesCache(10)
-		olderA, _ := begin(c, a)
-		newerB, _ := begin(c, b)
-		c.resolve([]SeriesRow{newerB}, false) // ClickHouse may have stored B.
-		c.resolve([]SeriesRow{olderA}, true)
-		if skips(c, a) || skips(c, b) {
-			t.Error("want nothing cached: B may be stored and would win over A")
+		// Use a new cache for each check: a miss in skips drops the cached row.
+		for _, row := range []SeriesRow{a, b} {
+			c := newSeriesCache(10)
+			olderA, _ := begin(c, a)
+			newerB, _ := begin(c, b)
+			c.resolve([]SeriesRow{newerB}, false) // ClickHouse may have stored B.
+			c.resolve([]SeriesRow{olderA}, true)
+			if skips(c, row) {
+				t.Errorf("%s was cached, want nothing: B may be stored and would win over A", row.MetricDescription)
+			}
 		}
 	})
 

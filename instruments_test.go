@@ -134,7 +134,7 @@ func TestExportRecordsMetrics(t *testing.T) {
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
-			server := newServer("test", tt.store, 10).(*dash0MetricsServiceServer)
+			server := newServer(tt.store, 10).(*dash0MetricsServiceServer)
 			instruments, read := testInstruments(t)
 			server.instruments = instruments
 			for _, metrics := range tt.exports {
@@ -154,7 +154,7 @@ func TestExportRecordsMetrics(t *testing.T) {
 // each attempt counts it.
 func TestExportCountsEveryAttempt(t *testing.T) {
 	store := &recordingStore{failOn: "gauge"}
-	server := newServer("test", store, 10).(*dash0MetricsServiceServer)
+	server := newServer(store, 10).(*dash0MetricsServiceServer)
 	instruments, read := testInstruments(t)
 	server.instruments = instruments
 	request := exportRequest(gaugeMetric("g", numberPoint(exportTime, 1), numberPoint(time.Unix(0, 0), 2)))
@@ -219,7 +219,7 @@ func TestExportFailureLogsSeriesID(t *testing.T) {
 			defer slog.SetDefault(previous)
 
 			store := &failingPointsStore{gaugeErr: tt.gaugeErr, sumErr: tt.sumErr}
-			if _, err := newServer("test", store, 10).Export(t.Context(), exportRequest(
+			if _, err := newServer(store, 10).Export(t.Context(), exportRequest(
 				gaugeMetric("g", numberPoint(exportTime, 1)), sumMetric("s", numberPoint(exportTime, 1)))); err == nil {
 				t.Fatal("Export succeeded")
 			}

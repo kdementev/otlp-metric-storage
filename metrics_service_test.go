@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -37,9 +38,6 @@ func (s *recordingStore) record(call string) error {
 	}
 	return errors.New("insert failed")
 }
-
-func (s *recordingStore) CreateTables(context.Context) error { return nil }
-func (s *recordingStore) Close() error                       { return nil }
 
 func (s *recordingStore) InsertSeries(_ context.Context, rows []SeriesRow) error {
 	s.mu.Lock()
@@ -101,6 +99,36 @@ func (s *rendezvousStore) InsertSum(ctx context.Context, rows []NumberPointRow) 
 	return s.recordingStore.InsertSum(ctx, rows)
 }
 
+// slowPointsStore delays point inserts that succeed, so one that fails returns
+// first. Like a database call, a delayed insert stops if its context ends.
+type slowPointsStore struct{ recordingStore }
+
+func (s *slowPointsStore) delay(ctx context.Context, call string) error {
+	if call == s.failOn {
+		return nil
+	}
+	select {
+	case <-time.After(time.Second):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *slowPointsStore) InsertGauge(ctx context.Context, rows []NumberPointRow) error {
+	if err := s.delay(ctx, "gauge"); err != nil {
+		return err
+	}
+	return s.recordingStore.InsertGauge(ctx, rows)
+}
+
+func (s *slowPointsStore) InsertSum(ctx context.Context, rows []NumberPointRow) error {
+	if err := s.delay(ctx, "sum"); err != nil {
+		return err
+	}
+	return s.recordingStore.InsertSum(ctx, rows)
+}
+
 func exportRequest(metrics ...*metricspb.Metric) *colmetricspb.ExportMetricsServiceRequest {
 	return &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: testResourceMetrics(metrics...)}
 }
@@ -109,7 +137,7 @@ var exportTime = time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 
 func TestExportStoresSeriesBeforePoints(t *testing.T) {
 	store := &recordingStore{}
-	out, err := newServer("test", store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
+	out, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
 		gaugeMetric("g", numberPoint(exportTime, 1)),
 		sumMetric("s", numberPoint(exportTime, 2)),
 	))
@@ -132,7 +160,7 @@ func TestExportWritesPointTablesConcurrently(t *testing.T) {
 	store := &rendezvousStore{gaugeStarted: make(chan struct{}), sumStarted: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	_, err := newServer("test", store, defaultSeriesCacheSize).Export(ctx, exportRequest(
+	_, err := newServer(store, defaultSeriesCacheSize).Export(ctx, exportRequest(
 		gaugeMetric("g", numberPoint(exportTime, 1)),
 		sumMetric("s", numberPoint(exportTime, 2)),
 	))
@@ -142,22 +170,33 @@ func TestExportWritesPointTablesConcurrently(t *testing.T) {
 }
 
 func TestExportFailedPointTableDoesNotStopOthers(t *testing.T) {
-	store := &recordingStore{failOn: "gauge"}
-	_, err := newServer("test", store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
-		gaugeMetric("g", numberPoint(exportTime, 1)),
-		sumMetric("s", numberPoint(exportTime, 2)),
-	))
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("Export error = %v, want code Unavailable so clients retry", err)
-	}
-	if len(store.sum) != 1 {
-		t.Errorf("stored %d sum points, want 1: a failed gauge insert must not stop the sum insert", len(store.sum))
+	for failing, want := range map[string]struct{ gauge, sum int }{
+		"gauge": {gauge: 0, sum: 1},
+		"sum":   {gauge: 1, sum: 0},
+	} {
+		t.Run(failing+" fails", func(t *testing.T) {
+			// Fake time ends the delay only once the failure has been handled.
+			synctest.Test(t, func(t *testing.T) {
+				store := &slowPointsStore{recordingStore{failOn: failing}}
+				_, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
+					gaugeMetric("g", numberPoint(exportTime, 1)),
+					sumMetric("s", numberPoint(exportTime, 2)),
+				))
+				if status.Code(err) != codes.Unavailable {
+					t.Fatalf("Export error = %v, want code Unavailable so clients retry", err)
+				}
+				if len(store.gauge) != want.gauge || len(store.sum) != want.sum {
+					t.Errorf("stored %d gauge and %d sum points, want %d and %d: one failure must not stop the other insert",
+						len(store.gauge), len(store.sum), want.gauge, want.sum)
+				}
+			})
+		})
 	}
 }
 
 func TestExportWritesOnlyNonEmptyTables(t *testing.T) {
 	store := &recordingStore{}
-	if _, err := newServer("test", store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime, 1)))); err != nil {
+	if _, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime, 1)))); err != nil {
 		t.Fatalf("Export: %v", err)
 	}
 	if want := []string{"series", "gauge"}; !slices.Equal(store.calls, want) {
@@ -167,7 +206,7 @@ func TestExportWritesOnlyNonEmptyTables(t *testing.T) {
 
 func TestExportWritesKnownSeriesOnce(t *testing.T) {
 	store := &recordingStore{}
-	server := newServer("test", store, defaultSeriesCacheSize)
+	server := newServer(store, defaultSeriesCacheSize)
 	for i := range 3 {
 		if _, err := server.Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime.Add(time.Duration(i)*time.Minute), 1)))); err != nil {
 			t.Fatalf("Export %d: %v", i, err)
@@ -183,7 +222,7 @@ func TestExportCachesSeriesOnlyAfterTheyAreStored(t *testing.T) {
 
 	t.Run("series insert fails", func(t *testing.T) {
 		store := &recordingStore{failOn: "series"}
-		server := newServer("test", store, defaultSeriesCacheSize)
+		server := newServer(store, defaultSeriesCacheSize)
 		if _, err := server.Export(t.Context(), request); err == nil {
 			t.Fatal("first export: want an error")
 		}
@@ -198,7 +237,7 @@ func TestExportCachesSeriesOnlyAfterTheyAreStored(t *testing.T) {
 
 	t.Run("point insert fails", func(t *testing.T) {
 		store := &recordingStore{failOn: "gauge"}
-		server := newServer("test", store, defaultSeriesCacheSize)
+		server := newServer(store, defaultSeriesCacheSize)
 		if _, err := server.Export(t.Context(), request); err == nil {
 			t.Fatal("first export: want an error")
 		}
@@ -222,7 +261,7 @@ func TestExportResolvesAllPendingSeries(t *testing.T) {
 		"no store":            nil,
 	} {
 		t.Run(name, func(t *testing.T) {
-			server := newServer("test", store, defaultSeriesCacheSize).(*dash0MetricsServiceServer)
+			server := newServer(store, defaultSeriesCacheSize).(*dash0MetricsServiceServer)
 			_, _ = server.Export(t.Context(), request)
 			if n := len(server.series.pending); n != 0 {
 				t.Errorf("%d series still pending after Export returned", n)
@@ -233,7 +272,7 @@ func TestExportResolvesAllPendingSeries(t *testing.T) {
 
 func TestExportFailedSeriesInsertStoresNoPoints(t *testing.T) {
 	store := &recordingStore{failOn: "series"}
-	_, err := newServer("test", store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
+	_, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
 
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("Export error = %v, want code Unavailable so clients retry", err)
@@ -246,7 +285,7 @@ func TestExportFailedSeriesInsertStoresNoPoints(t *testing.T) {
 func TestExportStoreErrorHidesDetails(t *testing.T) {
 	const internal = "dial tcp clickhouse-0.internal:9000: connection refused"
 	store := &recordingStore{failOn: "gauge", failErr: errors.New(internal)}
-	_, err := newServer("test", store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
+	_, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
 
 	if status.Code(err) != codes.Unavailable {
 		t.Fatalf("Export error = %v, want code Unavailable so clients retry", err)
@@ -256,19 +295,39 @@ func TestExportStoreErrorHidesDetails(t *testing.T) {
 	}
 }
 
-func TestExportCanceledByClient(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
+// Either the context or the store error alone must decide the status: the driver
+// can report an ended context as a connection error.
+func TestExportCanceledOrTimedOut(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	store := &recordingStore{failOn: "series", failErr: fmt.Errorf("sending batch: %w", context.Canceled)}
-	_, err := newServer("test", store, defaultSeriesCacheSize).Export(ctx, exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
-	if status.Code(err) != codes.Canceled {
-		t.Fatalf("Export error = %v, want code Canceled", err)
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer cancelExpired()
+	closed := errors.New("use of closed connection")
+
+	tests := map[string]struct {
+		ctx  context.Context
+		err  error
+		want codes.Code
+	}{
+		"canceled context": {canceled, closed, codes.Canceled},
+		"canceled error":   {t.Context(), fmt.Errorf("sending batch: %w", context.Canceled), codes.Canceled},
+		"expired context":  {expired, closed, codes.DeadlineExceeded},
+		"deadline error":   {t.Context(), fmt.Errorf("sending batch: %w", context.DeadlineExceeded), codes.DeadlineExceeded},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			store := &recordingStore{failOn: "series", failErr: tt.err}
+			_, err := newServer(store, defaultSeriesCacheSize).Export(tt.ctx, exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
+			if status.Code(err) != tt.want {
+				t.Fatalf("Export error = %v, want code %v", err, tt.want)
+			}
+		})
 	}
 }
 
 func TestExportReportsRejectedPoints(t *testing.T) {
 	store := &recordingStore{}
-	out, err := newServer("test", store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
+	out, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
 		gaugeMetric("g", numberPoint(exportTime, 1)),
 		&metricspb.Metric{Name: "h", Data: &metricspb.Metric_Histogram{Histogram: &metricspb.Histogram{
 			DataPoints: []*metricspb.HistogramDataPoint{{}, {}},
@@ -287,7 +346,7 @@ func TestExportReportsRejectedPoints(t *testing.T) {
 }
 
 func TestExportWithoutStore(t *testing.T) {
-	server := newServer("test", nil, defaultSeriesCacheSize)
+	server := newServer(nil, defaultSeriesCacheSize)
 
 	if _, err := server.Export(t.Context(), exportRequest()); err != nil {
 		t.Errorf("request without data points: %v", err)

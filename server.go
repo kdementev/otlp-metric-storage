@@ -121,7 +121,7 @@ func run() (err error) {
 		grpc.MaxRecvMsgSize(*maxReceiveMessageSize),
 		grpc.Creds(insecure.NewCredentials()),
 	)
-	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer(*listenAddr, store, *seriesCacheSize))
+	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer(store, *seriesCacheSize))
 
 	return serve(ctx, grpcServer, listener, *shutdownTimeout)
 }

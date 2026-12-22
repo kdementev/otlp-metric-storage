@@ -73,11 +73,9 @@ func UTCDay(t time.Time) time.Time {
 
 // MetricsStore implementations must support concurrent inserts.
 type MetricsStore interface {
-	CreateTables(ctx context.Context) error
 	InsertSeries(ctx context.Context, rows []SeriesRow) error
 	InsertGauge(ctx context.Context, rows []NumberPointRow) error
 	InsertSum(ctx context.Context, rows []NumberPointRow) error
-	Close() error
 }
 
 // rowError is an insert failure caused by the row of one series.

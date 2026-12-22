@@ -732,7 +732,7 @@ func TestGRPCToClickHouse(t *testing.T) {
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
-	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer("bufconn", store, defaultSeriesCacheSize))
+	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer(store, defaultSeriesCacheSize))
 	go func() {
 		if err := grpcServer.Serve(lis); err != nil {
 			log.Printf("error serving server: %v", err)
@@ -894,7 +894,7 @@ func TestRetryDeduplicationOverridesProfile(t *testing.T) {
 		t.Fatalf("store connection: deduplicate_insert = %q, want enable", mode)
 	}
 
-	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store}, defaultSeriesCacheSize)
+	server := newServer(&failOnceStore{ClickHouseMetricsStore: store}, defaultSeriesCacheSize)
 	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	request := exportRequest(gaugeMetric("g", numberPoint(ts, 1)), sumMetric("s", numberPoint(ts, 5)))
 	if _, err := server.Export(t.Context(), request); status.Code(err) != codes.Unavailable {
@@ -923,7 +923,7 @@ func TestLockedDeduplicationFailsStartup(t *testing.T) {
 
 func TestConcurrentExportsShareFlushes(t *testing.T) {
 	store := newTestStore(t)
-	server := newServer("test", store, defaultSeriesCacheSize)
+	server := newServer(store, defaultSeriesCacheSize)
 	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	const exports = 8
 	requests := make([]*colmetricspb.ExportMetricsServiceRequest, exports)
@@ -1045,7 +1045,7 @@ func TestSeriesCacheFollowsStoredRow(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			store := &heldSeriesStore{ClickHouseMetricsStore: newTestStore(t)}
-			server := newServer("test", store, defaultSeriesCacheSize)
+			server := newServer(store, defaultSeriesCacheSize)
 			ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 			export := func(description string) error {
 				metric := gaugeMetric("g", numberPoint(ts, 1))
@@ -1112,7 +1112,7 @@ func (s *failOnceStore) InsertSum(ctx context.Context, rows []NumberPointRow) er
 // Retrying the whole export must not duplicate the successful gauge insert.
 func TestExportRetryAfterPartialWrite(t *testing.T) {
 	store := newTestStore(t)
-	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store}, defaultSeriesCacheSize)
+	server := newServer(&failOnceStore{ClickHouseMetricsStore: store}, defaultSeriesCacheSize)
 	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	request := exportRequest(
 		gaugeMetric("g", numberPoint(ts, 1), numberPoint(ts.Add(time.Minute), 2)),
