@@ -229,7 +229,7 @@ func TestExportLimitQueuesOnOneConnection(t *testing.T) {
 }
 
 func TestLimitConcurrencyReleasesSlotOnPanic(t *testing.T) {
-	limit := limitConcurrency(1)
+	limit := limitConcurrency(1, defaultInstruments)
 	func() {
 		defer func() { _ = recover() }()
 		_, _ = limit(t.Context(), nil, nil, func(context.Context, any) (any, error) { panic("handler") })

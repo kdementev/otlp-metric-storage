@@ -14,8 +14,7 @@ import (
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/metric"
+	"go.opentelemetry.io/contrib/processors/minsev"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -42,20 +41,12 @@ const (
 	otelShutdownTimeout = 5 * time.Second
 )
 
-var (
-	meter                  = otel.Meter(name)
-	logger                 = otelslog.NewLogger(name)
-	metricsReceivedCounter metric.Int64Counter
-)
+var logger = otelslog.NewLogger(name)
+
+var logLevel minsev.Severity
 
 func init() {
-	var err error
-	metricsReceivedCounter, err = meter.Int64Counter("com.dash0.homeexercise.metrics.received",
-		metric.WithDescription("The number of metrics received by otlp-metrics-processor-backend"),
-		metric.WithUnit("{metric}"))
-	if err != nil {
-		panic(err)
-	}
+	flag.TextVar(&logLevel, "logLevel", minsev.SeverityInfo, "The lowest severity to log: DEBUG, INFO, WARN or ERROR")
 }
 
 func main() {
@@ -80,7 +71,7 @@ func run() (err error) {
 	// A second signal should terminate the process immediately.
 	context.AfterFunc(ctx, stopSignals)
 
-	otelShutdown, err := setupOTelSDK(ctx)
+	otelShutdown, err := setupOTelSDK(ctx, logLevel)
 	if err != nil {
 		return err
 	}
@@ -148,13 +139,13 @@ func openMetricsStore(ctx context.Context, cfg ClickHouseConfig) (*ClickHouseMet
 func newGRPCServer(maxConcurrentExports int, opts ...grpc.ServerOption) *grpc.Server {
 	return grpc.NewServer(append(opts,
 		grpc.MaxConcurrentStreams(uint32(maxConcurrentExports)),
-		grpc.ChainUnaryInterceptor(limitConcurrency(maxConcurrentExports)),
+		grpc.ChainUnaryInterceptor(limitConcurrency(maxConcurrentExports, defaultInstruments)),
 	)...)
 }
 
 // limitConcurrency rejects excess calls with a retryable status. Queuing them
 // would retain each decoded request in memory.
-func limitConcurrency(limit int) grpc.UnaryServerInterceptor {
+func limitConcurrency(limit int, instruments *instruments) grpc.UnaryServerInterceptor {
 	slots := make(chan struct{}, limit)
 	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
 		select {
@@ -162,6 +153,7 @@ func limitConcurrency(limit int) grpc.UnaryServerInterceptor {
 			defer func() { <-slots }()
 			return handler(ctx, req)
 		default:
+			instruments.exportsRefused.Add(ctx, 1)
 			return nil, status.Error(codes.Unavailable, "too many concurrent exports")
 		}
 	}

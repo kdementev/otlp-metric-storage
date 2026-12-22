@@ -80,6 +80,15 @@ type MetricsStore interface {
 	Close() error
 }
 
+// rowError is an insert failure caused by the row of one series.
+type rowError struct {
+	seriesID SeriesID
+	err      error
+}
+
+func (e *rowError) Error() string { return fmt.Sprintf("series %s: %v", e.seriesID, e.err) }
+func (e *rowError) Unwrap() error { return e.err }
+
 // ClickHouseConfig selects an existing database over the native protocol.
 type ClickHouseConfig struct {
 	Addr     string
@@ -176,7 +185,7 @@ func (s *ClickHouseMetricsStore) InsertSeries(ctx context.Context, rows []Series
 			r.ScopeDroppedAttrCount,
 			r.UpdatedAt,
 		); err != nil {
-			return fmt.Errorf("appending series row %s: %w", r.SeriesID, err)
+			return fmt.Errorf("appending series row: %w", &rowError{seriesID: r.SeriesID, err: err})
 		}
 	}
 	if err := batch.Send(); err != nil {
@@ -210,7 +219,7 @@ func (s *ClickHouseMetricsStore) insertNumberPoints(ctx context.Context, table s
 	for i := range rows {
 		r := &rows[i]
 		if err := batch.Append(r.SeriesID[:], r.StartTimeUnix, r.TimeUnix, r.Value, r.Flags); err != nil {
-			return fmt.Errorf("appending %s row for series %s: %w", table, r.SeriesID, err)
+			return fmt.Errorf("appending %s row: %w", table, &rowError{seriesID: r.SeriesID, err: err})
 		}
 	}
 	if err := batch.Send(); err != nil {

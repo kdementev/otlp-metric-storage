@@ -8,6 +8,7 @@ require (
 	github.com/zeebo/xxh3 v1.2.1
 	go.opentelemetry.io/contrib/bridges/otelslog v0.21.1
 	go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc v0.73.0
+	go.opentelemetry.io/contrib/processors/minsev v0.17.1
 	go.opentelemetry.io/otel v1.48.0
 	go.opentelemetry.io/otel/exporters/stdout/stdoutlog v1.48.0
 	go.opentelemetry.io/otel/exporters/stdout/stdoutmetric v1.48.0

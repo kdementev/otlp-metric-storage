@@ -77,6 +77,7 @@ Set the ClickHouse password through `CLICKHOUSE_PASSWORD`. The remaining setting
 | `-maxReceiveMessageSize` | `16777216`       | Largest accepted request in bytes                                            |
 | `-seriesCacheSize`       | `1048576`        | Series per generation (about 160 MiB for two full generations by default)     |
 | `-shutdownTimeout`       | `20s`            | Time for exports in progress to finish on shutdown before they are canceled  |
+| `-logLevel`              | `INFO`           | Lowest severity to log; `DEBUG` adds one record per export                   |
 
 ## Data model
 
@@ -201,7 +202,29 @@ ORDER BY Series DESC
   and a missed deadline returns `DEADLINE_EXCEEDED`.
 - **Shutdown.** SIGINT or SIGTERM stops new exports and waits for those in progress. After `-shutdownTimeout` the
   service cancels any that remain, then closes its ClickHouse connections.
-- **Telemetry.** The OpenTelemetry SDK writes service logs, metrics and traces to standard output.
+
+## Monitoring the service
+
+The OpenTelemetry SDK writes the service's own logs, metrics and traces to standard output. Metrics are written every
+10 seconds and on shutdown.
+
+| Metric | Attributes | Use |
+|---|---|---|
+| `com.dash0.homeexercise.data_points.received` | | Points in processed exports |
+| `com.dash0.homeexercise.data_points.stored` | `db.collection.name` | Points confirmed by ClickHouse |
+| `com.dash0.homeexercise.data_points.rejected` | `reason` | Points found invalid or unsupported |
+| `com.dash0.homeexercise.series_cache.lookups` | `result` (`hit`, `miss`) | Each miss attempts a metadata write |
+| `com.dash0.homeexercise.exports.refused` | | Exports over `-maxConcurrentExports` |
+| `db.client.operation.duration` | `db.collection.name`, `error.type` | Insert latency and failures per table |
+| `rpc.server.call.duration` | `rpc.status_code` | Export latency and outcome seen by clients |
+
+Counters cover every attempt. A retry counts its points again as received, rejected or stored, even when ClickHouse
+drops the duplicates. A failed export also counts its rejected points, although the client gets no `PartialSuccess`.
+
+Received points that are neither stored nor rejected are either still being written or belong to a failed export, so a
+small gap is normal under load. To find failures, use `db.client.operation.duration` with `error.type` set. For errors
+from ClickHouse itself, that is the ClickHouse error code. The log record `Storing metrics failed` has the cause, and a
+`series_id` if a single series caused the whole failure.
 
 ## Design decisions
 
@@ -221,6 +244,8 @@ ORDER BY Series DESC
   partitions have expired or been removed.
 - **Deployment.** Tested on single-node ClickHouse 26.2. Startup rejects replicated and shared engines, including those
   used by ClickHouse Cloud. There are no automatic schema migrations.
+- **Own telemetry.** Every export is traced and written to standard output. Before high-volume use, sample traces and
+  export over OTLP instead.
 - **Late retries.** The default window of 10,000 inserts per point table covers about 10 seconds at 1,000 inserts per
   second. Larger windows are supported.
 - **Several instances.** Independent caches can leave descriptive fields stale until the next UTC day.

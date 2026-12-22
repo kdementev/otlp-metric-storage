@@ -17,10 +17,12 @@ import (
 
 // MappedMetrics is the storage form of one export request.
 type MappedMetrics struct {
-	// Series holds one row per (Day, SeriesID) referenced by the points.
-	Series []SeriesRow
-	Gauge  []NumberPointRow
-	Sum    []NumberPointRow
+	// Series holds one row per (Day, SeriesID) referenced by the points,
+	// except those the cache already knows, counted by CachedSeries.
+	Series       []SeriesRow
+	CachedSeries int
+	Gauge        []NumberPointRow
+	Sum          []NumberPointRow
 	// Rejected counts data points that are not stored, by reason.
 	Rejected Rejections
 }
@@ -219,6 +221,7 @@ func (m *metricsMapper) addSeries(ctx seriesContext, id SeriesID, day time.Time,
 	m.seen[key] = struct{}{}
 	skip, version := m.stored.acquire(key, ctx.descriptive, m.updatedAt)
 	if skip {
+		m.out.CachedSeries++
 		return
 	}
 	row := ctx.template

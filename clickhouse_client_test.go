@@ -1,12 +1,56 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2/lib/column"
+	"github.com/ClickHouse/clickhouse-go/v2/lib/driver"
 )
+
+// failingBatchConn prepares batches that reject the second row.
+type failingBatchConn struct{ driver.Conn }
+
+func (failingBatchConn) PrepareBatch(context.Context, string, ...driver.PrepareBatchOption) (driver.Batch, error) {
+	return &failingBatch{}, nil
+}
+
+var errAppend = errors.New("append failed")
+
+type failingBatch struct {
+	driver.Batch
+	rows int
+}
+
+func (b *failingBatch) Append(...any) error {
+	if b.rows++; b.rows == 2 {
+		return errAppend
+	}
+	return nil
+}
+
+func (b *failingBatch) Abort() error { return nil }
+
+func TestInsertErrorIdentifiesSeries(t *testing.T) {
+	store := &ClickHouseMetricsStore{conn: failingBatchConn{}}
+	valid, invalid := SeriesID{1}, SeriesID{2}
+	points := []NumberPointRow{{SeriesID: valid}, {SeriesID: invalid}}
+
+	errs := map[string]error{
+		"series": store.InsertSeries(t.Context(), []SeriesRow{{SeriesID: valid}, {SeriesID: invalid}}),
+		"gauge":  store.InsertGauge(t.Context(), points),
+		"sum":    store.InsertSum(t.Context(), points),
+	}
+	for name, err := range errs {
+		var row *rowError
+		if !errors.As(err, &row) || row.seriesID != invalid || !errors.Is(err, errAppend) {
+			t.Errorf("%s insert: error = %v, want %v for series %s", name, err, errAppend, invalid)
+		}
+	}
+}
 
 func TestSeriesIDFixedStringScan(t *testing.T) {
 	for _, width := range []int{15, 16, 17} {
