@@ -274,4 +274,5 @@ go test -tags integration ./...    # needs Docker; starts its own ClickHouse
 ```
 
 The integration tests cover the path from gRPC to ClickHouse, retry deduplication, startup checks, and that time-range
-queries read only part of the data. `make` has shortcuts for the common commands.
+queries read only part of the data. `make` has shortcuts for the common commands. GitHub Actions runs these checks and the
+Compose setup for pull requests and pushes to `main`.

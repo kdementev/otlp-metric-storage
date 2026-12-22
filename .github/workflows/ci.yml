@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+      - name: Formatting
+        run: test -z "$(gofmt -l .)" || { gofmt -d .; exit 1; }
+      - name: Module files
+        run: go mod tidy -diff
+      - name: Vet
+        run: go vet ./... && go vet -tags integration ./...
+      - name: Unit tests
+        run: go test -race -shuffle=on -count=1 ./...
+
+  integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.26"
+      - name: Integration tests against ClickHouse
+        run: go test -tags integration -count=1 ./...
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build, start and send metrics
+        run: |
+          docker compose up --build --detach --wait
+          docker compose run --rm telemetrygen
+          points=$(docker compose exec -T clickhouse clickhouse-client --query 'SELECT count() FROM otel_metrics_gauge')
+          test "$points" = 20
+      - name: Server logs
+        if: failure()
+        run: docker compose logs
