@@ -85,6 +85,25 @@ func TestSeriesCacheFailedWriteIsNotCached(t *testing.T) {
 	}
 }
 
+// ClickHouse may have stored the update despite the error, so the cached row can
+// no longer be trusted.
+func TestSeriesCacheFailedUpdateDropsCachedRow(t *testing.T) {
+	a, b := cachedRow(1, cacheDay, "A"), cachedRow(1, cacheDay, "B")
+	for name, rotate := range map[string]bool{"current generation": false, "previous generation": true} {
+		t.Run(name, func(t *testing.T) {
+			c := newSeriesCache(1)
+			write(t, c, a, true)
+			if rotate {
+				write(t, c, cachedRow(2, cacheDay, ""), true)
+			}
+			write(t, c, b, false)
+			if skips(c, a) {
+				t.Error("A was skipped after a failed update to B")
+			}
+		})
+	}
+}
+
 func TestSeriesCacheVersionsIncrease(t *testing.T) {
 	c := newSeriesCache(10)
 	now := cacheDay.Add(time.Hour)
