@@ -71,7 +71,7 @@ func UTCDay(t time.Time) time.Time {
 	return time.Date(y, m, d, 0, 0, 0, 0, time.UTC)
 }
 
-// MetricsStore persists series metadata and data points.
+// MetricsStore implementations must support concurrent inserts.
 type MetricsStore interface {
 	CreateTables(ctx context.Context) error
 	InsertSeries(ctx context.Context, rows []SeriesRow) error
@@ -80,15 +80,16 @@ type MetricsStore interface {
 	Close() error
 }
 
-// ClickHouseConfig configures the ClickHouse connection.
+// ClickHouseConfig selects an existing database over the native protocol.
 type ClickHouseConfig struct {
 	Addr     string
 	Database string
 	Username string
 	Password string
+	MaxConns int // Zero uses the driver's pool limits.
 }
 
-// ClickHouseMetricsStore implements MetricsStore using a ClickHouse connection.
+// ClickHouseMetricsStore shares a connection pool across exports.
 type ClickHouseMetricsStore struct {
 	conn driver.Conn
 }
@@ -111,7 +112,10 @@ func NewClickHouseMetricsStore(ctx context.Context, cfg ClickHouseConfig) (*Clic
 			// deduplicate_insert precedence over async_insert_deduplicate.
 			"deduplicate_insert": "enable",
 		},
-		DialTimeout: 5 * time.Second,
+		// Also limits the wait for a free pooled connection.
+		DialTimeout:  5 * time.Second,
+		MaxOpenConns: cfg.MaxConns,
+		MaxIdleConns: cfg.MaxConns,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("opening clickhouse connection: %w", err)
@@ -215,7 +219,7 @@ func (s *ClickHouseMetricsStore) insertNumberPoints(ctx context.Context, table s
 	return nil
 }
 
-// Close closes the underlying ClickHouse connection.
+// Close releases the pool. Call it only after exports have drained.
 func (s *ClickHouseMetricsStore) Close() error {
 	return s.conn.Close()
 }

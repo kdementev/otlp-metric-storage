@@ -16,13 +16,13 @@ import (
 type dash0MetricsServiceServer struct {
 	addr   string
 	store  MetricsStore
-	series *seriesCache // series rows confirmed stored
+	series *seriesCache
 
 	colmetricspb.UnimplementedMetricsServiceServer
 }
 
-func newServer(addr string, store MetricsStore) colmetricspb.MetricsServiceServer {
-	return &dash0MetricsServiceServer{addr: addr, store: store, series: newSeriesCache(defaultSeriesCacheSize)}
+func newServer(addr string, store MetricsStore, seriesCacheSize int) colmetricspb.MetricsServiceServer {
+	return &dash0MetricsServiceServer{addr: addr, store: store, series: newSeriesCache(seriesCacheSize)}
 }
 
 func (m *dash0MetricsServiceServer) Export(ctx context.Context, request *colmetricspb.ExportMetricsServiceRequest) (*colmetricspb.ExportMetricsServiceResponse, error) {
@@ -52,9 +52,8 @@ func (m *dash0MetricsServiceServer) Export(ctx context.Context, request *colmetr
 	return response, nil
 }
 
-// storeErrorStatus maps a storage failure to a gRPC status. The message is
-// fixed: the cause can contain addresses, schema details or query fragments,
-// so it goes to the server log only.
+// storeErrorStatus hides database addresses and query details, which belong
+// only in server logs.
 func storeErrorStatus(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled):
@@ -62,7 +61,7 @@ func storeErrorStatus(ctx context.Context, err error) error {
 	case errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded):
 		return status.Error(codes.DeadlineExceeded, "storing metrics timed out")
 	default:
-		// Treat other storage errors as retryable.
+		// Let OTLP clients retry storage failures.
 		return status.Error(codes.Unavailable, "storing metrics failed")
 	}
 }

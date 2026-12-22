@@ -1,5 +1,7 @@
 package main
 
+import "strconv"
+
 const (
 	seriesTable               = "otel_metrics_series"
 	gaugeTable                = "otel_metrics_gauge"
@@ -9,9 +11,12 @@ const (
 	summaryTable              = "otel_metrics_summary"
 )
 
-// One logical row per series per active UTC day.
-// ReplacingMergeTree deduplicates by ORDER BY, so descriptive fields
-// must stay out of the sorting key.
+// Each async insert counts separately toward the window, even in a
+// shared flush. At 1,000 inserts/s, 10,000 entries cover about 10 s.
+const pointDeduplicationWindow = 10000
+
+// Keep SeriesID in ORDER BY so distinct series never merge. Exclude descriptive
+// fields so ReplacingMergeTree can replace older metadata for the same day.
 const seriesTableDDL = `
 CREATE TABLE IF NOT EXISTS ` + seriesTable + ` (
     Day                    Date CODEC(ZSTD(1)),
@@ -48,14 +53,11 @@ const pointTableFlagsColumn = `
 
 // Using bare TimeUnix as the final sorting key disables hourly pruning
 // for time-only queries in ClickHouse 26.2.
-//
-// Each async insert counts separately toward the deduplication window,
-// even in a shared flush. At 1,000 inserts/s, 10,000 entries cover about 10 s.
-const pointTableSettings = `
+var pointTableSettings = `
 ) ENGINE = MergeTree
 PARTITION BY toDate(TimeUnix)
 ORDER BY (toStartOfHour(TimeUnix), SeriesID, toUnixTimestamp64Nano(TimeUnix))
-SETTINGS non_replicated_deduplication_window = 10000
+SETTINGS non_replicated_deduplication_window = ` + strconv.Itoa(pointDeduplicationWindow) + `
 `
 
 const numberPointColumns = `
@@ -95,7 +97,6 @@ func pointTableDDL(table, valueColumns string) string {
 		pointTableSettings
 }
 
-// schemaDDL returns the DDL statements for all tables, in creation order.
 func schemaDDL() []string {
 	return []string{
 		seriesTableDDL,

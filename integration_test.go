@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -35,7 +37,6 @@ const (
 	testClickHousePassword = "test"
 )
 
-// testClickHouseAddr points to the shared ClickHouse container.
 var testClickHouseAddr string
 
 func TestMain(m *testing.M) {
@@ -77,22 +78,132 @@ var nonIdentifierChars = regexp.MustCompile(`[^a-z0-9_]+`)
 // newTestStore creates an isolated database for each test invocation.
 func newTestStore(t *testing.T) *ClickHouseMetricsStore {
 	t.Helper()
-	ctx := context.Background()
 	database := "test_" + nonIdentifierChars.ReplaceAllString(strings.ToLower(t.Name()), "_")
 
 	adminExec(t, "DROP DATABASE IF EXISTS "+database+" SYNC")
 	adminExec(t, "CREATE DATABASE "+database)
 	t.Cleanup(func() { adminExec(t, "DROP DATABASE IF EXISTS "+database+" SYNC") })
 
-	store, err := NewClickHouseMetricsStore(ctx, testClickHouseConfig(database))
+	store, err := openMetricsStore(context.Background(), testClickHouseConfig(database))
 	if err != nil {
-		t.Fatalf("connecting to %s: %v", database, err)
+		t.Fatalf("opening store in %s: %v", database, err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	if err := store.CreateTables(ctx); err != nil {
-		t.Fatalf("creating tables in %s: %v", database, err)
-	}
 	return store
+}
+
+func TestStartupChecksExistingTables(t *testing.T) {
+	const window = "non_replicated_deduplication_window"
+	recreate := func(table, ddl, old, new string) []string {
+		if !strings.Contains(ddl, old) {
+			t.Fatalf("DDL of %s does not contain %q", table, old)
+		}
+		return []string{"DROP TABLE " + table + " SYNC", strings.Replace(ddl, old, new, 1)}
+	}
+	gaugeDDL := pointTableDDL(gaugeTable, numberPointColumns)
+	_, gaugeEngineClause, _ := strings.Cut(gaugeDDL, "ENGINE = ")
+	tests := map[string]struct {
+		change []string
+		want   []string // Expected error fragments. Empty means startup should succeed.
+	}{
+		"current tables": {},
+		"larger window": {
+			change: []string{"ALTER TABLE " + gaugeTable + " MODIFY SETTING " + window + " = 20000"},
+		},
+		"millisecond series versions": {
+			change: recreate(seriesTable, seriesTableDDL, "DateTime64(9, 'UTC')", "DateTime64(3, 'UTC')"),
+			want:   []string{seriesTable, "UpdatedAt", "DateTime64(3, 'UTC')", "DateTime64(9, 'UTC')"},
+		},
+		"extra column": {
+			change: []string{"ALTER TABLE " + gaugeTable + " ADD COLUMN Note String"},
+		},
+		"series sorting key without SeriesID": {
+			change: recreate(seriesTable, seriesTableDDL, "ServiceName, SeriesID)", "ServiceName)"),
+			want:   []string{seriesTable + `: sorting key is "Day, MetricName, ServiceName", want "Day, MetricName, ServiceName, SeriesID"`},
+		},
+		"series engine without version": {
+			change: recreate(seriesTable, seriesTableDDL, "ReplacingMergeTree(UpdatedAt)", "ReplacingMergeTree"),
+			want:   []string{seriesTable + `: engine is "ReplacingMergeTree", want "ReplacingMergeTree(UpdatedAt)"`},
+		},
+		"point engine without storage": {
+			change: recreate(gaugeTable, gaugeDDL, gaugeEngineClause, "Null"),
+			want:   []string{gaugeTable + `: engine is "Null", want "MergeTree"`},
+		},
+		"point column missing": {
+			change: []string{"ALTER TABLE " + gaugeTable + " DROP COLUMN Flags"},
+			want:   []string{gaugeTable + ": column Flags UInt32 is missing"},
+		},
+		"point column not insertable": {
+			change: []string{"ALTER TABLE " + sumTable + " MODIFY COLUMN Flags UInt32 MATERIALIZED 0"},
+			want:   []string{sumTable + ": column Flags UInt32 is missing or not insertable"},
+		},
+		"every problem is reported": {
+			change: []string{
+				"ALTER TABLE " + gaugeTable + " MODIFY SETTING " + window + " = 100",
+				"ALTER TABLE " + sumTable + " RESET SETTING " + window,
+			},
+			want: []string{gaugeTable + ": " + window + " is 100", sumTable + ": " + window + " is 0"},
+		},
+		// The original schema used the same table names.
+		"original wide table": {
+			change: []string{
+				"DROP TABLE " + gaugeTable + " SYNC",
+				"CREATE TABLE " + gaugeTable + " (ServiceName String, TimeUnix DateTime64(9), Value Float64)" +
+					" ENGINE = MergeTree ORDER BY (ServiceName, TimeUnix)",
+			},
+			want: []string{gaugeTable, window},
+		},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			store := newTestStore(t)
+			for _, statement := range tt.change {
+				if err := store.conn.Exec(t.Context(), statement); err != nil {
+					t.Fatalf("executing %q: %v", statement, err)
+				}
+			}
+			var database string
+			if err := store.conn.QueryRow(t.Context(), "SELECT currentDatabase()").Scan(&database); err != nil {
+				t.Fatalf("reading database: %v", err)
+			}
+
+			restarted, err := openMetricsStore(t.Context(), testClickHouseConfig(database))
+			if err == nil {
+				defer restarted.Close()
+			}
+			if len(tt.want) == 0 {
+				if err != nil {
+					t.Fatalf("startup: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatal("startup succeeded with incompatible tables")
+			}
+			for _, part := range tt.want {
+				if !strings.Contains(err.Error(), part) {
+					t.Errorf("startup error %q does not mention %q", err, part)
+				}
+			}
+		})
+	}
+}
+
+// Catch new writer columns missing from the independent startup checks.
+func TestSchemaCheckCoversWrittenColumns(t *testing.T) {
+	store := newTestStore(t)
+	for _, want := range expectedTables() {
+		if !slices.Contains([]string{seriesTable, gaugeTable, sumTable}, want.name) {
+			continue
+		}
+		got, err := store.readTableDefinition(t.Context(), want.name)
+		if err != nil {
+			t.Fatalf("reading %s: %v", want.name, err)
+		}
+		if !maps.Equal(got.columns, want.columns) {
+			t.Errorf("table %s: columns = %v, checked columns = %v", want.name, got.columns, want.columns)
+		}
+	}
 }
 
 // adminExec runs a statement on the shared container's default database.
@@ -570,7 +681,6 @@ func TestTimeRangeQueriesPrune(t *testing.T) {
 			got := explainGranules(t, store, tt.table, tt.query)
 			assertCount(t, store, tt.query, tt.wantRows)
 			t.Logf("selected %d of %d granules", got.Selected, got.Initial)
-			// Every query matches rows in the fixture.
 			if got.Initial == 0 || got.Selected == 0 {
 				t.Fatalf("query selects %d of %d granules: expected a non-empty read\n%s",
 					got.Selected, got.Initial, tt.query)
@@ -588,7 +698,6 @@ func TestTimeRangeQueriesPrune(t *testing.T) {
 	logCompression(t, store, gaugeTable)
 }
 
-// logCompression reports the compression ratio for each column.
 func logCompression(t *testing.T, store *ClickHouseMetricsStore, table string) {
 	t.Helper()
 	rows, err := store.conn.Query(context.Background(), `
@@ -623,7 +732,7 @@ func TestGRPCToClickHouse(t *testing.T) {
 
 	lis := bufconn.Listen(1024 * 1024)
 	grpcServer := grpc.NewServer()
-	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer("bufconn", store))
+	colmetricspb.RegisterMetricsServiceServer(grpcServer, newServer("bufconn", store, defaultSeriesCacheSize))
 	go func() {
 		if err := grpcServer.Serve(lis); err != nil {
 			log.Printf("error serving server: %v", err)
@@ -703,7 +812,6 @@ func TestGRPCToClickHouse(t *testing.T) {
 		t.Errorf("gauge values = %v, want [99.9 42]", values)
 	}
 
-	// The sum point is reachable through the series lookup.
 	var sum float64
 	if err := store.conn.QueryRow(ctx, `
 		SELECT Value FROM `+sumTable+`
@@ -786,7 +894,7 @@ func TestRetryDeduplicationOverridesProfile(t *testing.T) {
 		t.Fatalf("store connection: deduplicate_insert = %q, want enable", mode)
 	}
 
-	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store})
+	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store}, defaultSeriesCacheSize)
 	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	request := exportRequest(gaugeMetric("g", numberPoint(ts, 1)), sumMetric("s", numberPoint(ts, 5)))
 	if _, err := server.Export(t.Context(), request); status.Code(err) != codes.Unavailable {
@@ -803,10 +911,9 @@ func TestLockedDeduplicationFailsStartup(t *testing.T) {
 	admin := newTestStore(t)
 	cfg := userWithProfile(t, admin, "deduplicate_insert = 'disable' CONST")
 
-	store, err := NewClickHouseMetricsStore(t.Context(), cfg)
+	store, err := openMetricsStore(t.Context(), cfg)
 	if err == nil {
 		defer store.Close()
-		err = store.CreateTables(t.Context())
 	}
 	if err == nil || !strings.Contains(err.Error(), "deduplicate_insert") {
 		t.Fatalf("startup error = %v, want a failure naming deduplicate_insert", err)
@@ -816,7 +923,7 @@ func TestLockedDeduplicationFailsStartup(t *testing.T) {
 
 func TestConcurrentExportsShareFlushes(t *testing.T) {
 	store := newTestStore(t)
-	server := newServer("test", store)
+	server := newServer("test", store, defaultSeriesCacheSize)
 	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	const exports = 8
 	requests := make([]*colmetricspb.ExportMetricsServiceRequest, exports)
@@ -938,7 +1045,7 @@ func TestSeriesCacheFollowsStoredRow(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			store := &heldSeriesStore{ClickHouseMetricsStore: newTestStore(t)}
-			server := newServer("test", store)
+			server := newServer("test", store, defaultSeriesCacheSize)
 			ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 			export := func(description string) error {
 				metric := gaugeMetric("g", numberPoint(ts, 1))
@@ -989,7 +1096,6 @@ func TestSeriesCacheFollowsStoredRow(t *testing.T) {
 	}
 }
 
-// failOnceStore fails the first sum insert, then behaves like the real store.
 type failOnceStore struct {
 	*ClickHouseMetricsStore
 	sumFailed bool
@@ -1003,11 +1109,10 @@ func (s *failOnceStore) InsertSum(ctx context.Context, rows []NumberPointRow) er
 	return s.ClickHouseMetricsStore.InsertSum(ctx, rows)
 }
 
-// A client retries the whole request after a partial write. The gauge points
-// stored by the failed attempt must not be stored again.
+// Retrying the whole export must not duplicate the successful gauge insert.
 func TestExportRetryAfterPartialWrite(t *testing.T) {
 	store := newTestStore(t)
-	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store})
+	server := newServer("test", &failOnceStore{ClickHouseMetricsStore: store}, defaultSeriesCacheSize)
 	ts := time.Date(2026, 1, 2, 10, 0, 0, 0, time.UTC)
 	request := exportRequest(
 		gaugeMetric("g", numberPoint(ts, 1), numberPoint(ts.Add(time.Minute), 2)),
@@ -1026,8 +1131,7 @@ func TestExportRetryAfterPartialWrite(t *testing.T) {
 	assertCount(t, store, "SELECT count() FROM "+gaugeTable, 2)
 	assertCount(t, store, "SELECT count() FROM "+sumTable, 1)
 
-	// Deduplication compares whole blocks, not series and timestamp: a
-	// different observation for the same series and timestamp is kept.
+	// A different value at the same timestamp is a distinct observation.
 	if _, err := server.Export(t.Context(), exportRequest(gaugeMetric("g", numberPoint(ts, 3)))); err != nil {
 		t.Fatalf("export with a different value: %v", err)
 	}
