@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
@@ -71,6 +72,11 @@ func startServer(t *testing.T, store MetricsStore, maxConcurrentExports int, tim
 // Each client gets a separate connection to exercise the process-wide limit.
 func (s *runningServer) client(t *testing.T) colmetricspb.MetricsServiceClient {
 	t.Helper()
+	return colmetricspb.NewMetricsServiceClient(s.connect(t))
+}
+
+func (s *runningServer) connect(t *testing.T) *grpc.ClientConn {
+	t.Helper()
 	conn, err := grpc.NewClient("passthrough://bufnet",
 		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 			return s.listener.DialContext(ctx)
@@ -79,7 +85,7 @@ func (s *runningServer) client(t *testing.T) colmetricspb.MetricsServiceClient {
 		t.Fatalf("creating client: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return colmetricspb.NewMetricsServiceClient(conn)
+	return conn
 }
 
 func exportGauge(ctx context.Context, client colmetricspb.MetricsServiceClient) chan error {
@@ -228,13 +234,50 @@ func TestExportLimitQueuesOnOneConnection(t *testing.T) {
 	}
 }
 
+// A busy server is healthy: restarting it would only lose capacity.
+func TestHealthCheckIgnoresExportLimit(t *testing.T) {
+	store := newBlockingStore()
+	server := startServer(t, store, 1, time.Minute)
+	export := exportGauge(t.Context(), server.client(t))
+	receive(t, "insert to start", store.started)
+
+	client := healthpb.NewHealthClient(server.connect(t))
+	for _, service := range []string{"", "opentelemetry.proto.collector.metrics.v1.MetricsService"} {
+		response, err := client.Check(t.Context(), &healthpb.HealthCheckRequest{Service: service})
+		if err != nil || response.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+			t.Errorf("health of %q = %v, %v; want SERVING", service, response.GetStatus(), err)
+		}
+	}
+	close(store.release)
+	if err := receive(t, "export", export); err != nil {
+		t.Errorf("export: %v", err)
+	}
+}
+
+func TestHealthWatchDoesNotDelayShutdown(t *testing.T) {
+	server := startServer(t, &recordingStore{}, 1, time.Minute)
+	stream, err := healthpb.NewHealthClient(server.connect(t)).Watch(t.Context(), &healthpb.HealthCheckRequest{})
+	if err != nil {
+		t.Fatalf("starting watch: %v", err)
+	}
+	if _, err := stream.Recv(); status.Code(err) != codes.Unimplemented {
+		t.Errorf("watch: error = %v, want code Unimplemented", err)
+	}
+	server.shutdown()
+	if err := receive(t, "serve", server.done); err != nil {
+		t.Errorf("serve: %v", err)
+	}
+}
+
+var exportInfo = &grpc.UnaryServerInfo{FullMethod: colmetricspb.MetricsService_Export_FullMethodName}
+
 func TestLimitConcurrencyReleasesSlotOnPanic(t *testing.T) {
 	limit := limitConcurrency(1, defaultInstruments)
 	func() {
 		defer func() { _ = recover() }()
-		_, _ = limit(t.Context(), nil, nil, func(context.Context, any) (any, error) { panic("handler") })
+		_, _ = limit(t.Context(), nil, exportInfo, func(context.Context, any) (any, error) { panic("handler") })
 	}()
-	_, err := limit(t.Context(), nil, nil, func(context.Context, any) (any, error) { return nil, nil })
+	_, err := limit(t.Context(), nil, exportInfo, func(context.Context, any) (any, error) { return nil, nil })
 	if err != nil {
 		t.Errorf("call after a panic: %v", err)
 	}

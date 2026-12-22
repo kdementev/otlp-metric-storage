@@ -78,6 +78,7 @@ Set the ClickHouse password through `CLICKHOUSE_PASSWORD`. The remaining setting
 | `-seriesCacheSize`       | `1048576`        | Series per generation (about 160 MiB for two full generations by default)     |
 | `-shutdownTimeout`       | `20s`            | Time for exports in progress to finish on shutdown before they are canceled  |
 | `-logLevel`              | `INFO`           | Lowest severity to log; `DEBUG` adds one record per export                   |
+| `-healthCheck`           | `false`          | Check the server running at `-listenAddr`, then exit with 0 if it is healthy |
 
 ## Data model
 
@@ -200,6 +201,8 @@ ORDER BY Series DESC
 - **Overload and errors.** Calls can wait for a stream on a busy connection. Exceeding the process-wide limit or
   encountering a storage failure returns `UNAVAILABLE`, which clients can retry. Cancellation returns `CANCELLED`
   and a missed deadline returns `DEADLINE_EXCEEDED`.
+- **Health checks.** The standard `grpc.health.v1.Health/Check` call works as a Kubernetes gRPC probe. It reports
+  whether the service accepts calls, not whether ClickHouse is available, and does not count towards the export limit.
 - **Shutdown.** SIGINT or SIGTERM stops new exports and waits for those in progress. After `-shutdownTimeout` the
   service cancels any that remain, then closes its ClickHouse connections.
 

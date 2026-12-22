@@ -243,8 +243,8 @@ func TestExportFailureLogsSeriesID(t *testing.T) {
 func TestLimitConcurrencyCountsRefusedExports(t *testing.T) {
 	instruments, read := testInstruments(t)
 	limit := limitConcurrency(1, instruments)
-	_, err := limit(t.Context(), nil, nil, func(ctx context.Context, _ any) (any, error) {
-		_, refused := limit(ctx, nil, nil, func(context.Context, any) (any, error) { return nil, nil })
+	_, err := limit(t.Context(), nil, exportInfo, func(ctx context.Context, _ any) (any, error) {
+		_, refused := limit(ctx, nil, exportInfo, func(context.Context, any) (any, error) { return nil, nil })
 		if refused == nil {
 			t.Error("second call was not refused")
 		}

@@ -14,11 +14,13 @@ import (
 
 	"go.opentelemetry.io/contrib/bridges/otelslog"
 	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc/filters"
 	"go.opentelemetry.io/contrib/processors/minsev"
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 )
 
@@ -31,6 +33,7 @@ var (
 	clickhouseAddr        = flag.String("clickhouseAddr", "localhost:9000", "The ClickHouse native protocol address")
 	clickhouseDatabase    = flag.String("clickhouseDatabase", "default", "The ClickHouse database, which must exist")
 	clickhouseUser        = flag.String("clickhouseUser", "default", "The ClickHouse user; set the password in CLICKHOUSE_PASSWORD")
+	healthCheck           = flag.Bool("healthCheck", false, "Check the health of the server running at -listenAddr, then exit")
 )
 
 const name = "dash0.com/otlp-log-processor-backend"
@@ -59,6 +62,9 @@ func main() {
 
 func run() (err error) {
 	flag.Parse()
+	if *healthCheck {
+		return checkHealth(context.Background(), *listenAddr)
+	}
 	if *maxConcurrentExports < 1 {
 		return fmt.Errorf("-maxConcurrentExports must be at least 1, got %d", *maxConcurrentExports)
 	}
@@ -111,7 +117,7 @@ func run() (err error) {
 	}
 
 	grpcServer := newGRPCServer(*maxConcurrentExports,
-		grpc.StatsHandler(otelgrpc.NewServerHandler()),
+		grpc.StatsHandler(otelgrpc.NewServerHandler(otelgrpc.WithFilter(filters.Not(filters.HealthCheck())))),
 		grpc.MaxRecvMsgSize(*maxReceiveMessageSize),
 		grpc.Creds(insecure.NewCredentials()),
 	)
@@ -134,20 +140,26 @@ func openMetricsStore(ctx context.Context, cfg ClickHouseConfig) (*ClickHouseMet
 	return store, nil
 }
 
-// newGRPCServer limits concurrent exports across all connections.
-// MaxConcurrentStreams alone applies per connection.
+// newGRPCServer limits concurrent exports across all connections and answers
+// health checks. MaxConcurrentStreams alone applies per connection.
 func newGRPCServer(maxConcurrentExports int, opts ...grpc.ServerOption) *grpc.Server {
-	return grpc.NewServer(append(opts,
+	server := grpc.NewServer(append(opts,
 		grpc.MaxConcurrentStreams(uint32(maxConcurrentExports)),
 		grpc.ChainUnaryInterceptor(limitConcurrency(maxConcurrentExports, defaultInstruments)),
 	)...)
+	healthpb.RegisterHealthServer(server, newHealthServer())
+	return server
 }
 
-// limitConcurrency rejects excess calls with a retryable status. Queuing them
-// would retain each decoded request in memory.
+// limitConcurrency rejects excess exports with a retryable status. Queuing them
+// would retain each decoded request in memory. Other calls are not limited, so
+// a busy server still answers health checks.
 func limitConcurrency(limit int, instruments *instruments) grpc.UnaryServerInterceptor {
 	slots := make(chan struct{}, limit)
-	return func(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if info.FullMethod != colmetricspb.MetricsService_Export_FullMethodName {
+			return handler(ctx, req)
+		}
 		select {
 		case slots <- struct{}{}:
 			defer func() { <-slots }()
