@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	colmetricspb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
@@ -98,6 +99,36 @@ func (s *rendezvousStore) InsertSum(ctx context.Context, rows []NumberPointRow) 
 	return s.recordingStore.InsertSum(ctx, rows)
 }
 
+// slowPointsStore delays point inserts that succeed, so one that fails returns
+// first. Like a database call, a delayed insert stops if its context ends.
+type slowPointsStore struct{ recordingStore }
+
+func (s *slowPointsStore) delay(ctx context.Context, call string) error {
+	if call == s.failOn {
+		return nil
+	}
+	select {
+	case <-time.After(time.Second):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *slowPointsStore) InsertGauge(ctx context.Context, rows []NumberPointRow) error {
+	if err := s.delay(ctx, "gauge"); err != nil {
+		return err
+	}
+	return s.recordingStore.InsertGauge(ctx, rows)
+}
+
+func (s *slowPointsStore) InsertSum(ctx context.Context, rows []NumberPointRow) error {
+	if err := s.delay(ctx, "sum"); err != nil {
+		return err
+	}
+	return s.recordingStore.InsertSum(ctx, rows)
+}
+
 func exportRequest(metrics ...*metricspb.Metric) *colmetricspb.ExportMetricsServiceRequest {
 	return &colmetricspb.ExportMetricsServiceRequest{ResourceMetrics: testResourceMetrics(metrics...)}
 }
@@ -139,16 +170,27 @@ func TestExportWritesPointTablesConcurrently(t *testing.T) {
 }
 
 func TestExportFailedPointTableDoesNotStopOthers(t *testing.T) {
-	store := &recordingStore{failOn: "gauge"}
-	_, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
-		gaugeMetric("g", numberPoint(exportTime, 1)),
-		sumMetric("s", numberPoint(exportTime, 2)),
-	))
-	if status.Code(err) != codes.Unavailable {
-		t.Fatalf("Export error = %v, want code Unavailable so clients retry", err)
-	}
-	if len(store.sum) != 1 {
-		t.Errorf("stored %d sum points, want 1: a failed gauge insert must not stop the sum insert", len(store.sum))
+	for failing, want := range map[string]struct{ gauge, sum int }{
+		"gauge": {gauge: 0, sum: 1},
+		"sum":   {gauge: 1, sum: 0},
+	} {
+		t.Run(failing+" fails", func(t *testing.T) {
+			// Fake time ends the delay only once the failure has been handled.
+			synctest.Test(t, func(t *testing.T) {
+				store := &slowPointsStore{recordingStore{failOn: failing}}
+				_, err := newServer(store, defaultSeriesCacheSize).Export(t.Context(), exportRequest(
+					gaugeMetric("g", numberPoint(exportTime, 1)),
+					sumMetric("s", numberPoint(exportTime, 2)),
+				))
+				if status.Code(err) != codes.Unavailable {
+					t.Fatalf("Export error = %v, want code Unavailable so clients retry", err)
+				}
+				if len(store.gauge) != want.gauge || len(store.sum) != want.sum {
+					t.Errorf("stored %d gauge and %d sum points, want %d and %d: one failure must not stop the other insert",
+						len(store.gauge), len(store.sum), want.gauge, want.sum)
+				}
+			})
+		})
 	}
 }
 
@@ -253,13 +295,33 @@ func TestExportStoreErrorHidesDetails(t *testing.T) {
 	}
 }
 
-func TestExportCanceledByClient(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
+// Either the context or the store error alone must decide the status: the driver
+// can report an ended context as a connection error.
+func TestExportCanceledOrTimedOut(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
 	cancel()
-	store := &recordingStore{failOn: "series", failErr: fmt.Errorf("sending batch: %w", context.Canceled)}
-	_, err := newServer(store, defaultSeriesCacheSize).Export(ctx, exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
-	if status.Code(err) != codes.Canceled {
-		t.Fatalf("Export error = %v, want code Canceled", err)
+	expired, cancelExpired := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer cancelExpired()
+	closed := errors.New("use of closed connection")
+
+	tests := map[string]struct {
+		ctx  context.Context
+		err  error
+		want codes.Code
+	}{
+		"canceled context": {canceled, closed, codes.Canceled},
+		"canceled error":   {t.Context(), fmt.Errorf("sending batch: %w", context.Canceled), codes.Canceled},
+		"expired context":  {expired, closed, codes.DeadlineExceeded},
+		"deadline error":   {t.Context(), fmt.Errorf("sending batch: %w", context.DeadlineExceeded), codes.DeadlineExceeded},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			store := &recordingStore{failOn: "series", failErr: tt.err}
+			_, err := newServer(store, defaultSeriesCacheSize).Export(tt.ctx, exportRequest(gaugeMetric("g", numberPoint(exportTime, 1))))
+			if status.Code(err) != tt.want {
+				t.Fatalf("Export error = %v, want code %v", err, tt.want)
+			}
+		})
 	}
 }
 

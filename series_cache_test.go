@@ -156,13 +156,16 @@ func TestSeriesCacheOverlappingWrites(t *testing.T) {
 	})
 
 	t.Run("newest write fails", func(t *testing.T) {
-		c := newSeriesCache(10)
-		olderA, _ := begin(c, a)
-		newerB, _ := begin(c, b)
-		c.resolve([]SeriesRow{newerB}, false) // ClickHouse may have stored B.
-		c.resolve([]SeriesRow{olderA}, true)
-		if skips(c, a) || skips(c, b) {
-			t.Error("want nothing cached: B may be stored and would win over A")
+		// Use a new cache for each check: a miss in skips drops the cached row.
+		for _, row := range []SeriesRow{a, b} {
+			c := newSeriesCache(10)
+			olderA, _ := begin(c, a)
+			newerB, _ := begin(c, b)
+			c.resolve([]SeriesRow{newerB}, false) // ClickHouse may have stored B.
+			c.resolve([]SeriesRow{olderA}, true)
+			if skips(c, row) {
+				t.Errorf("%s was cached, want nothing: B may be stored and would win over A", row.MetricDescription)
+			}
 		}
 	})
 

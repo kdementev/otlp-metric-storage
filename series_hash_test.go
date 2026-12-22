@@ -192,17 +192,19 @@ func TestSeriesIDChangesWithEachIdentifyingField(t *testing.T) {
 		"nested value":     {a: withPointAttr(kvlistValue(kv("x", intValue(1)))), b: withPointAttr(kvlistValue(kv("x", intValue(2))))},
 		"positive vs -0.0": {a: withPointAttr(doubleValue(0)), b: withPointAttr(doubleValue(math.Copysign(0, -1)))},
 		// Length prefixes keep field boundaries: "ab"+"c" must differ from "a"+"bc".
+		// Where a type tag separates the strings, they contain the tag (\x01 is
+		// tagString), so that only the prefixes tell the variants apart.
 		"framing: key/value": {
-			a: func(s *seriesIdentity) { s.pointAttrs = []*commonpb.KeyValue{kv("ab", strValue("c"))} },
-			b: func(s *seriesIdentity) { s.pointAttrs = []*commonpb.KeyValue{kv("a", strValue("bc"))} },
+			a: func(s *seriesIdentity) { s.pointAttrs = []*commonpb.KeyValue{kv("a\x01b", strValue("c"))} },
+			b: func(s *seriesIdentity) { s.pointAttrs = []*commonpb.KeyValue{kv("a", strValue("b\x01c"))} },
 		},
 		"framing: scope name/version": {
 			a: func(s *seriesIdentity) { s.scopeName, s.scopeVersion = "ab", "c" },
 			b: func(s *seriesIdentity) { s.scopeName, s.scopeVersion = "a", "bc" },
 		},
 		"framing: array elements": {
-			a: withPointAttr(arrayValue(strValue("ab"), strValue("c"))),
-			b: withPointAttr(arrayValue(strValue("a"), strValue("bc"))),
+			a: withPointAttr(arrayValue(strValue("a\x01b"), strValue("c"))),
+			b: withPointAttr(arrayValue(strValue("a"), strValue("b\x01c"))),
 		},
 	}
 	for name, tt := range tests {
